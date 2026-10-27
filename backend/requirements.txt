@@ -11,3 +11,4 @@ redis>=5.0,<7
 pytest>=8,<9
 cryptography>=43,<47
 pyyaml>=6,<7
+docker>=7,<8

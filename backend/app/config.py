@@ -1,6 +1,8 @@
 from functools import lru_cache
 
-from pydantic import model_validator
+import re
+
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 INSECURE_SECRETS = {"", "change-me"}
@@ -32,6 +34,37 @@ class Settings(BaseSettings):
     github_api_url: str = "https://api.github.com"
 
     dev_login_enabled: bool = False
+
+    # Analysis (step 3+)
+    # "docker" runs repo code in a throwaway container (required in production);
+    # "local" runs it in a temp folder on the worker, for development only.
+    sandbox_mode: str = "docker"
+    sandbox_image: str = "python:{version}-slim"
+    sandbox_memory: str = "2g"
+    sandbox_cpus: float = 2.0
+    sandbox_tools: str = "pytest pytest-timeout pylint bandit"
+    run_timeout_seconds: int = 600
+    per_test_timeout_seconds: int = 60
+    rules_path: str = "rules.yaml"
+    # Run analysis jobs in the API process instead of the RQ worker (tests only).
+    jobs_inline: bool = False
+
+    @field_validator("github_app_slug", mode="before")
+    @classmethod
+    def _slug_only(cls, v):
+        # Accept a pasted URL like https://github.com/settings/apps/rino-local or .../apps/rino-local
+        if not isinstance(v, str):
+            return v
+        v = v.strip().rstrip("/")
+        match = re.search(r"/apps/([^/?#]+)", v)
+        return (match.group(1) if match else v).lower()
+
+    @field_validator("sandbox_mode")
+    @classmethod
+    def _sandbox_mode(cls, v: str) -> str:
+        if v not in ("docker", "local"):
+            raise ValueError("SANDBOX_MODE must be 'docker' or 'local'")
+        return v
 
     @property
     def github_app_configured(self) -> bool:
@@ -68,6 +101,8 @@ class Settings(BaseSettings):
                 raise ValueError("DEV_LOGIN_ENABLED must be false in production")
             if self.github_app_id and len(self.github_webhook_secret) < 20:
                 raise ValueError("GITHUB_WEBHOOK_SECRET must be set (20+ characters) in production")
+            if self.sandbox_mode != "docker":
+                raise ValueError("SANDBOX_MODE must be 'docker' in production")
         return self
 
 

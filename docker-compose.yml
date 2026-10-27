@@ -53,6 +53,10 @@ services:
     volumes:
       - ./backend:/app
       - ./secrets:/secrets:ro
+      # The worker starts one throwaway sandbox container per analysis run.
+      # This gives the worker control of Docker on this machine, so only run
+      # Rino's own worker here, never untrusted code.
+      - /var/run/docker.sock:/var/run/docker.sock
     depends_on:
       postgres:
         condition: service_healthy

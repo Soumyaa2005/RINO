@@ -1,14 +1,14 @@
 """Database models.
 
 Step 1: orgs, users, audit log. Step 2: GitHub App installations, repos and
-each repo's test environment. Runs, findings, fixes and PRs come later.
+each repo's test environment. Steps 3-4: runs, run steps, test results, findings.
 """
 
 import enum
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import JSON, BigInteger, Boolean, DateTime, Enum, ForeignKey, String, Uuid
+from sqlalchemy import JSON, BigInteger, Boolean, DateTime, Enum, Float, ForeignKey, Integer, String, Text, Uuid
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db import Base
@@ -147,3 +147,109 @@ class RepoTestConfig(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
     repo: Mapped[Repo] = relationship(back_populates="test_config")
+
+
+# ----------------------------------------------------------------------------- analysis runs (steps 3-4)
+
+
+class RunStatus(str, enum.Enum):
+    queued = "queued"
+    running = "running"
+    completed = "completed"      # tests and checks ran; findings are in
+    no_tests = "no_tests"        # pytest found no tests; static checks still ran
+    setup_failed = "setup_failed"  # couldn't install or start the tests (not a code bug)
+    timed_out = "timed_out"      # partial results kept
+    failed = "failed"            # Rino itself failed (clone error, sandbox error)
+
+
+class Severity(str, enum.Enum):
+    critical = "critical"
+    high = "high"
+    medium = "medium"
+    low = "low"
+
+
+class FindingCategory(str, enum.Enum):
+    code = "code"                # a real code finding, triaged by severity
+    environment = "environment"  # missing third-party package etc. (rule 1)
+    flaky = "flaky"              # failed, then passed on re-run (rule 1)
+
+
+class Run(Base):
+    __tablename__ = "runs"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    org_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("orgs.id"), index=True)
+    repo_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("repos.id"), index=True)
+    branch: Mapped[str] = mapped_column(String(255))
+    commit_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    runner: Mapped[RunnerType] = mapped_column(_enum(RunnerType, "run_runner_type"))
+    status: Mapped[RunStatus] = mapped_column(_enum(RunStatus, "run_status"), index=True)
+    started_by_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    summary: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    repo: Mapped[Repo] = relationship()
+    started_by: Mapped[User | None] = relationship()
+    steps: Mapped[list["RunStep"]] = relationship(order_by="RunStep.position", cascade="all, delete-orphan")
+
+
+class RunStep(Base):
+    __tablename__ = "run_steps"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    run_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("runs.id"), index=True)
+    position: Mapped[int] = mapped_column(Integer)
+    name: Mapped[str] = mapped_column(String(50))
+    status: Mapped[str] = mapped_column(String(20), default="pending")  # pending, running, done, failed, skipped
+    log: Mapped[str] = mapped_column(Text, default="")
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class TestResult(Base):
+    __tablename__ = "test_results"
+    __test__ = False  # not a pytest class
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    run_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("runs.id"), index=True)
+    test_id: Mapped[str] = mapped_column(String(500))
+    outcome: Mapped[str] = mapped_column(String(20))  # passed, failed, error, skipped, flaky
+    duration: Mapped[float] = mapped_column(Float, default=0.0)
+    message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    output: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class Finding(Base):
+    __tablename__ = "findings"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    run_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("runs.id"), index=True)
+    repo_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("repos.id"), index=True)
+    fingerprint: Mapped[str] = mapped_column(String(40), index=True)
+    category: Mapped[FindingCategory] = mapped_column(_enum(FindingCategory, "finding_category"))
+    source: Mapped[str] = mapped_column(String(20))   # pytest, pylint, bandit
+    kind: Mapped[str] = mapped_column(String(40))     # test_failure, collection_error, test_timeout, lint, security
+    rule_id: Mapped[str] = mapped_column(String(100))  # e.g. NameError, E0602, B608
+    severity: Mapped[Severity | None] = mapped_column(_enum(Severity, "severity"), nullable=True)
+    base_severity: Mapped[Severity | None] = mapped_column(_enum(Severity, "base_severity"), nullable=True)
+    reason: Mapped[str] = mapped_column(Text, default="")        # why it got its base severity
+    adjustments: Mapped[list] = mapped_column(JSON, default=list)  # e.g. ["+1 regression"]
+    action: Mapped[str] = mapped_column(String(30), default="dashboard")
+    priority: Mapped[int] = mapped_column(Integer, default=0)  # 1 = first in the list
+    file: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    line: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    symbol: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    message: Mapped[str] = mapped_column(Text)
+    code_line: Mapped[str | None] = mapped_column(Text, nullable=True)
+    details: Mapped[str | None] = mapped_column(Text, nullable=True)  # traceback or tool output
+    test_ids: Mapped[list] = mapped_column(JSON, default=list)
+    occurrences: Mapped[int] = mapped_column(Integer, default=1)
+    also_reported_by: Mapped[list] = mapped_column(JSON, default=list)
+    is_new: Mapped[bool] = mapped_column(Boolean, default=True)
+    regression: Mapped[bool] = mapped_column(Boolean, default=False)
+    explanation: Mapped[str | None] = mapped_column(Text, nullable=True)  # AI root cause (step 5)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

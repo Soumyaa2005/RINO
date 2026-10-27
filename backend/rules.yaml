@@ -1,0 +1,79 @@
+# Rino triage rules
+#
+# These six rules decide how every finding is classified. Plain code reads this
+# file at the start of each run; the AI never decides severity or actions.
+# Edit the values below, then restart the worker. (An editor in Settings comes in step 9.)
+#
+# Severity levels, high to low: critical, high, medium, low
+
+version: 1
+
+# Rule 1: Not a code bug.
+# Setup failures, missing third-party packages and flaky tests are listed
+# separately and never get an issue or a fix.
+not_a_bug:
+  flaky_reruns: 2          # re-run each failing test alone this many times; passes once = flaky
+  max_tests_to_rerun: 20   # cap so a badly broken suite doesn't take forever
+
+# Rule 2: Drop noise.
+# Code under these paths is ignored. `# nosec` and `# pylint: disable` comments,
+# and the repo's own .pylintrc / bandit config, are always respected.
+noise:
+  exclude_paths: [venv/, .venv/, env/, build/, dist/, migrations/, node_modules/, site-packages/, .tox/]
+  hide_pylint_categories: [convention, refactor, info]
+  drop_bandit_in_test_files: [B101]   # `assert` is how pytest works
+  test_paths: [tests/, test/]         # plus any test_*.py, *_test.py, conftest.py
+
+# Rule 3: One cause, one finding.
+# Same tool + rule + file + function + code line = one finding. Tests failing
+# with the same error in the same function = one finding. A pylint error and a
+# failing test that point at the same function and cause are merged.
+dedupe:
+  merge_pylint_with_tests:
+    E0602: [NameError, UnboundLocalError]   # undefined variable
+    E1120: [TypeError]                      # missing argument
+    E1121: [TypeError]                      # too many arguments
+    E1101: [AttributeError]                 # no such member
+    E0401: [ImportError, ModuleNotFoundError]
+    E0611: [ImportError]
+    E0001: [SyntaxError]                    # syntax error
+  # Also merged automatically: pylint errors in files that import a module that
+  # can't be parsed (E0001 "Cannot import", E0401, E0611) go under that module's
+  # syntax error, and pylint E0401 for a missing package goes under rule 1.
+
+# Rule 4: Severity by evidence.
+severity:
+  # Folders that matter most. A failing test whose error points into one of
+  # these is Critical. Example: [app/auth/, app/payments/]
+  core_modules: []
+  pytest:
+    collection_error: critical   # repo code crashes on import or has a syntax error
+    test_failure: high           # becomes critical inside core_modules
+    test_timeout: high
+  pylint:
+    critical: [E0001]            # syntax error
+    by_category:
+      fatal: medium
+      error: medium
+      warning: low
+  bandit:
+    # [bandit severity][bandit confidence]
+    matrix:
+      HIGH:   {HIGH: critical, MEDIUM: high,   LOW: medium}
+      MEDIUM: {HIGH: medium,   MEDIUM: medium, LOW: low}
+      LOW:    {HIGH: low,      MEDIUM: low,    LOW: low}
+    # Common causes of real breaches; never rated below High.
+    at_least_high: [B105, B106, B107, B608, B602, B307, B102, B301, B506, B501, B201]
+
+# Rule 5: Context shifts severity one level, never more.
+adjust:
+  lower_one_level_in: [tests/, test/, scripts/, examples/]
+  raise_one_level_for_regressions: true   # a test that passed last run fails now
+
+# Rule 6: Only Critical goes to GitHub.
+# Every finding gets an AI explanation on the dashboard (step 5).
+actions:
+  critical: issue_and_fix      # proposed GitHub Issue + suggested fix, top priority
+  high: needs_attention
+  medium: dashboard
+  low: dashboard

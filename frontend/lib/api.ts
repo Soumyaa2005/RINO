@@ -117,3 +117,80 @@ export function formatDate(iso: string | null): string {
   if (!iso) return "—";
   return new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }
+
+export type RunStatus = "queued" | "running" | "completed" | "no_tests" | "setup_failed" | "timed_out" | "failed";
+export type Severity = "critical" | "high" | "medium" | "low";
+
+export interface RunStep {
+  name: string;
+  status: "pending" | "running" | "done" | "failed" | "skipped";
+  log: string;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface RunSummary {
+  critical?: number;
+  high?: number;
+  medium?: number;
+  low?: number;
+  flaky?: number;
+  environment?: number;
+  new?: number;
+  filtered?: number;
+  filtered_by?: Record<string, number>;
+  tests?: { total: number; passed: number; failed: number; error: number; skipped: number; flaky: number };
+}
+
+export interface Run {
+  id: string;
+  repo_id: string;
+  repo_full_name: string;
+  branch: string;
+  commit_sha: string | null;
+  runner: RunnerType;
+  status: RunStatus;
+  error: string | null;
+  summary: RunSummary;
+  started_by: string | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  steps: RunStep[] | null;
+}
+
+export interface Finding {
+  id: string;
+  category: "code" | "environment" | "flaky";
+  source: "pytest" | "pylint" | "bandit";
+  kind: string;
+  rule_id: string;
+  severity: Severity | null;
+  base_severity: Severity | null;
+  reason: string;
+  adjustments: string[];
+  action: string;
+  priority: number;
+  file: string | null;
+  line: number | null;
+  symbol: string | null;
+  message: string;
+  code_line: string | null;
+  details: string | null;
+  test_ids: string[];
+  occurrences: number;
+  also_reported_by: string[];
+  is_new: boolean;
+  regression: boolean;
+  explanation: string | null;
+}
+
+export interface TestResultRow {
+  test_id: string;
+  outcome: "passed" | "failed" | "error" | "skipped" | "flaky";
+  duration: number;
+  message: string | null;
+  output: string | null;
+}
+
+export const ACTIVE_RUN: RunStatus[] = ["queued", "running"];

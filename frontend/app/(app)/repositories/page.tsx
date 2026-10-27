@@ -372,7 +372,7 @@ function TestEnvForm({ repo, onSaved }: { repo: Repo; onSaved: (r: Repo) => void
             <label>
               <span className="label">Test command</span>
               <input className="input mt-1 font-mono" value={testCmd} onChange={(e) => setTestCmd(e.target.value)} />
-              <span className="mt-1 block text-xs text-ink-faint">One pytest command. Rino adds --junitxml itself.</span>
+              <span className="mt-1 block text-xs text-ink-faint">One pytest command. Rino runs it as <code>python -m pytest</code> so the repo root is importable, and adds its own result options.</span>
             </label>
             <label>
               <span className="label">Python version</span>
