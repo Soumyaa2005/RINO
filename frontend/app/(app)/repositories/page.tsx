@@ -272,7 +272,7 @@ const RUNNER_OPTIONS: { value: RunnerType; title: string; body: string }[] = [
   { value: "sandbox", title: "Rino sandbox", body: "Rino clones the repo into an isolated Docker container and runs pytest itself." },
 ];
 
-const PYTHON_VERSIONS = ["3.9", "3.10", "3.11", "3.12", "3.13"];
+const PYTHON_VERSIONS = ["3.8", "3.9", "3.10", "3.11", "3.12", "3.13"];
 
 function TestEnvForm({ repo, onSaved }: { repo: Repo; onSaved: (r: Repo) => void }) {
   const cfg = repo.test_config;

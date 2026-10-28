@@ -14,7 +14,7 @@ from pydantic import BaseModel, field_validator, model_validator
 from app.git_providers.base import GitProvider, GitProviderError
 from app.models import RunnerType
 
-PYTHON_VERSIONS = ["3.9", "3.10", "3.11", "3.12", "3.13"]
+PYTHON_VERSIONS = ["3.8", "3.9", "3.10", "3.11", "3.12", "3.13"]
 WORKFLOW_RE = re.compile(r"^\.github/workflows/[A-Za-z0-9._-]+\.ya?ml$")
 JUNIT_ARTIFACT = "rino-junit"
 TEST_ROOT_MARKERS = {"tests", "test", "pytest.ini", "conftest.py", "pyproject.toml", "setup.cfg", "tox.ini"}
