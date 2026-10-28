@@ -1,0 +1,3129 @@
+From c0e7127ac13e0fda671a6b1c0af49f99a9be1448 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 22 Oct 2026 15:25:53 +0000
+Subject: [PATCH] Step 2: GitHub App install, repo sync, webhooks, Repository
+ Setup
+
+- Install the GitHub App from Rino (state-checked Setup URL) and sync repos
+- Signed webhooks keep repos current (added/removed, suspend, uninstall)
+- Per-repo test environment: GitHub Actions, dev instance, or Rino sandbox,
+  with validation and a connection check
+- Repo and branch picker for all members; admins can hide repos
+- GitProvider interface with a GitHub App implementation
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AVLcbY32yXW1Jn1XvNZ5CU
+---
+ .env.example                                  |  11 +
+ .gitignore                                    |   3 +
+ README.md                                     | 181 +++++--
+ backend/alembic/versions/0002_github_repos.py |  78 +++
+ backend/app/config.py                         |  21 +
+ backend/app/git_providers/__init__.py         |   0
+ backend/app/git_providers/base.py             | 101 ++++
+ backend/app/git_providers/github.py           | 218 +++++++++
+ backend/app/main.py                           |   4 +-
+ backend/app/models.py                         |  84 +++-
+ backend/app/repo_checks.py                    | 153 ++++++
+ backend/app/repo_sync.py                      |  70 +++
+ backend/app/routers/github.py                 | 339 +++++++++++++
+ backend/app/routers/repos.py                  |  54 +++
+ backend/app/schemas.py                        |  80 ++-
+ backend/app/security.py                       |   3 +
+ backend/requirements.txt                      |   2 +
+ backend/tests/conftest.py                     |  31 ++
+ backend/tests/fake_github.py                  | 130 +++++
+ backend/tests/test_github_repos.py            | 355 ++++++++++++++
+ docker-compose.yml                            |   2 +
+ frontend/app/(app)/dashboard/page.tsx         |  83 +++-
+ frontend/app/(app)/repositories/page.tsx      | 457 +++++++++++++++++-
+ frontend/app/api/[...path]/route.ts           |  12 +-
+ frontend/components/AppShell.tsx              |  12 +-
+ frontend/components/RepoSelection.tsx         | 146 ++++++
+ frontend/lib/api.ts                           |  55 ++-
+ secrets/README.txt                            |   2 +
+ 28 files changed, 2600 insertions(+), 87 deletions(-)
+ create mode 100644 backend/alembic/versions/0002_github_repos.py
+ create mode 100644 backend/app/git_providers/__init__.py
+ create mode 100644 backend/app/git_providers/base.py
+ create mode 100644 backend/app/git_providers/github.py
+ create mode 100644 backend/app/repo_checks.py
+ create mode 100644 backend/app/repo_sync.py
+ create mode 100644 backend/app/routers/github.py
+ create mode 100644 backend/app/routers/repos.py
+ create mode 100644 backend/tests/fake_github.py
+ create mode 100644 backend/tests/test_github_repos.py
+ create mode 100644 frontend/components/RepoSelection.tsx
+ create mode 100644 secrets/README.txt
+
+diff --git a/.env.example b/.env.example
+index b94612e..495ff31 100644
+--- a/.env.example
++++ b/.env.example
+@@ -22,6 +22,17 @@ BOOTSTRAP_ADMIN_GITHUB_LOGIN=your-github-username
+ GITHUB_CLIENT_ID=
+ GITHUB_CLIENT_SECRET=
+ 
++# GitHub App repo access (step 2). App ID is on the app's settings page; the slug is
++# the last part of its public URL (github.com/apps/<slug>).
++GITHUB_APP_ID=
++GITHUB_APP_SLUG=
++# Download a private key from the app's settings page and save it as secrets/github-app.pem.
++# Inside Docker that folder is mounted at /secrets.
++GITHUB_APP_PRIVATE_KEY_PATH=/secrets/github-app.pem
++# Same value you type into the app's Webhook secret field.
++# Generate one with: python3 -c "import secrets; print(secrets.token_urlsafe(32))"
++GITHUB_WEBHOOK_SECRET=
++
+ # Local testing only: shows a "dev login" box on the login page so you can sign in
+ # as an existing user without GitHub. Refused when APP_ENV=production.
+ DEV_LOGIN_ENABLED=false
+diff --git a/.gitignore b/.gitignore
+index 4cb9e6c..b0fdbe0 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -6,3 +6,6 @@ __pycache__/
+ node_modules/
+ .next/
+ *.db
++secrets/*
++*.pem
++!secrets/README.txt
+diff --git a/README.md b/README.md
+index d3d5ecc..8e49fd9 100644
+--- a/README.md
++++ b/README.md
+@@ -2,43 +2,73 @@
+ 
+ Rino connects to GitHub, runs the tests and static checks already in a Python repo, triages what it finds with fixed rules, raises critical bugs as GitHub Issues, and suggests a fix that a developer approves before Rino opens a draft pull request.
+ 
+-This repo is being built in steps. **Step 1 (this version)** sets up the foundation:
++It's being built in steps. Done so far:
+ 
+-- docker-compose with frontend, backend, worker, Postgres and Redis
+-- Database migrations (orgs, users, audit log)
+-- Login with GitHub
+-- Admin and Developer roles, enforced on every backend endpoint
++**Step 1:** foundation
++- docker-compose with frontend, backend, worker, Postgres and Redis; database migrations
++- Login with GitHub; Admin and Developer roles, enforced on every backend endpoint
+ - Settings → Users & roles (invite, change role, deactivate) and the audit log
+-- App shell with role-aware navigation; later screens show where they arrive
++
++**Step 2:** connect repositories
++- Install the GitHub App from Rino and choose which repos it can see; repos sync automatically
++- Repository Setup: per repo, choose **where tests run** (GitHub Actions, a dev instance, or the Rino sandbox) and check that it's set up correctly
++- Signed GitHub webhooks keep the repo list current (repos added or removed, app suspended or uninstalled)
++- Repo and branch picker in the top bar for everyone; Developers only see repos an Admin enabled
+ 
+ ## Run it locally (macOS)
+ 
+ You need **Docker Desktop** running.
+ 
+-### 1. Create the GitHub App (login part only for now)
++### 1. Create the GitHub App
++
++GitHub → **Settings → Developer settings → GitHub Apps → New GitHub App**:
++
++| Field | Value |
++|---|---|
++| GitHub App name | anything unique, e.g. `rino-local-yourname` |
++| Homepage URL | `http://localhost:3000` |
++| Callback URL | `http://localhost:3000/api/auth/github/callback` |
++| Request user authorization (OAuth) during installation | unchecked |
++| Setup URL (under *Post installation*) | `http://localhost:3000/api/github/setup` |
++| Redirect on update | **checked** |
++| Webhook → Active | checked if you set up ngrok (below), otherwise unchecked |
++| Webhook URL | `https://<your-ngrok-domain>/api/webhooks/github` |
++| Webhook secret | a random string (also goes in `.env`) |
++
++**Repository permissions:**
+ 
+-1. GitHub → **Settings → Developer settings → GitHub Apps → New GitHub App**
+-2. **GitHub App name:** anything unique, e.g. `rino-local-yourname`
+-3. **Homepage URL:** `http://localhost:3000`
+-4. **Callback URL:** `http://localhost:3000/api/auth/github/callback`
+-5. Leave **"Request user authorization (OAuth) during installation"** unchecked
+-6. **Webhook:** uncheck **Active** for now (step 2 turns it on)
+-7. **Permissions:** none needed yet (step 2 adds them)
+-8. **Where can this GitHub App be installed?** "Only on this account" is fine for local work
+-9. Create the app, then on its page copy the **Client ID** and click **Generate a new client secret**
++| Permission | Access | Why |
++|---|---|---|
++| Contents | Read-only | read code, workflows and config files |
++| Metadata | Read-only | required by GitHub |
++
++Later steps add more (Issues, Pull requests and Actions write access, Contents write). GitHub asks the installer to approve the new permissions when that happens.
++
++**Subscribe to events:** none needed. Installation events are always sent to GitHub Apps.
++
++**Where can this GitHub App be installed?** "Only on this account" is fine for local work.
++
++After creating it, on the app's page:
++1. Copy the **App ID** and **Client ID**, and note the **slug**: the last part of the app's public URL, `github.com/apps/<slug>`.
++2. **Generate a new client secret** and copy it.
++3. **Generate a private key**. A `.pem` file downloads. Save it as `secrets/github-app.pem` in this repo. The `secrets/` folder is git-ignored.
+ 
+ ### 2. Configure
+ 
+ ```zsh
+ cp .env.example .env
+-python3 -c "import secrets; print(secrets.token_urlsafe(48))"   # paste as SESSION_SECRET
++python3 -c "import secrets; print(secrets.token_urlsafe(48))"   # SESSION_SECRET
++python3 -c "import secrets; print(secrets.token_urlsafe(32))"   # GITHUB_WEBHOOK_SECRET
+ ```
+ 
+ In `.env`, set:
+ 
+-- `SESSION_SECRET` to the value above
+-- `BOOTSTRAP_ADMIN_GITHUB_LOGIN` to **your** GitHub username (you become the first Admin)
+-- `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` from step 1
++- `SESSION_SECRET`
++- `BOOTSTRAP_ADMIN_GITHUB_LOGIN`: **your** GitHub username (you become the first Admin)
++- `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`
++- `GITHUB_APP_ID`, `GITHUB_APP_SLUG`
++- `GITHUB_APP_PRIVATE_KEY_PATH=/secrets/github-app.pem` (already the default)
++- `GITHUB_WEBHOOK_SECRET`: the same value you typed into the app's webhook secret field
+ 
+ ### 3. Start
+ 
+@@ -46,13 +76,67 @@ In `.env`, set:
+ docker compose up --build
+ ```
+ 
+-Open http://localhost:3000 and click **Login with GitHub**. The first login by `BOOTSTRAP_ADMIN_GITHUB_LOGIN` creates your Admin account. Everyone else needs an invite from **Settings → Users & roles**; uninvited people see "ask your Admin for access".
++Open http://localhost:3000 and click **Login with GitHub**. Migrations run automatically when the backend starts.
++
++### 4. Connect repositories
+ 
+-Database migrations run automatically when the backend container starts.
++1. As Admin, open **Repository Setup** → **Install GitHub App**.
++2. On GitHub, pick the account and the repositories Rino may access, then **Install**.
++3. GitHub sends you back to Rino and the repos appear.
++4. For each repo, click **Set up**, choose where its tests run, then **Save & check**.
++
++A repo must show **Ready** before analysis can run on it (analysis arrives in step 3).
++
++### Webhooks while developing locally (optional)
++
++GitHub can't reach `localhost`. To receive webhooks, expose port 3000 with [ngrok](https://ngrok.com/):
++
++```zsh
++brew install ngrok
++ngrok http 3000
++```
++
++Copy the `https://….ngrok-free.app` address into the app's **Webhook URL** as `https://….ngrok-free.app/api/webhooks/github`, and set **Active**. Without webhooks everything still works: use **Sync repos** on Repository Setup after changing repo access on GitHub.
+ 
+ ### Trying roles without a second GitHub account
+ 
+-Set `DEV_LOGIN_ENABLED=true` in `.env` and restart. The login page then shows a **Dev login** box where you can sign in as any invited user by username, no GitHub needed. It is refused when `APP_ENV=production`; keep it off anywhere but your own machine.
++Set `DEV_LOGIN_ENABLED=true` in `.env` and restart. The login page then shows a **Dev login** box where you can sign in as any invited user by username. It is refused when `APP_ENV=production`.
++
++## Where tests run
++
++Each repo picks one test environment on Repository Setup.
++
++| Option | How it works | What Rino checks |
++|---|---|---|
++| **GitHub Actions** | Rino starts your existing test workflow and reads its results | workflow file exists, has a `workflow_dispatch` trigger, uploads a `rino-junit` artifact |
++| **Dev instance** | Same, but the workflow runs on your own server through a [GitHub self-hosted runner](https://docs.github.com/en/actions/hosting-your-own-runners) | the above, plus a job uses `runs-on: self-hosted` |
++| **Rino sandbox** | Rino clones the repo into an isolated Docker container and runs pytest | `requirements.txt` exists if the setup command uses it; tests or pytest config present |
++
++For GitHub Actions or a dev instance, the workflow needs these two parts so Rino can start it and read the results:
++
++```yaml
++on:
++  push:
++  workflow_dispatch:        # lets Rino start the workflow
++
++jobs:
++  test:
++    runs-on: ubuntu-latest  # or: self-hosted, for a dev instance
++    steps:
++      - uses: actions/checkout@v4
++      - uses: actions/setup-python@v5
++        with:
++          python-version: "3.11"
++      - run: pip install -r requirements.txt
++      - run: pytest --junitxml=junit.xml
++      - uses: actions/upload-artifact@v4
++        if: always()        # upload results even when tests fail
++        with:
++          name: rino-junit
++          path: junit.xml
++```
++
++If developers also use the dev instance, tick **shared** so Rino runs one job at a time.
+ 
+ ## Run the backend tests
+ 
+@@ -63,46 +147,53 @@ uv pip install -r requirements.txt
+ pytest -q
+ ```
+ 
+-Tests use a temporary SQLite database by default. To run them against Postgres, set `DATABASE_URL` to an empty Postgres database first.
++Tests use a temporary SQLite database and an in-memory fake of the GitHub API. They exercise the real GitHub code: App JWT signing, installation tokens, pagination and file reads. To run against Postgres, set `DATABASE_URL` to an empty Postgres database first.
+ 
+ ## How it fits together
+ 
+ ```
+ browser ──► frontend (Next.js, :3000) ──/api/*──► backend (FastAPI, :8000) ──► Postgres
++                                                        │        │
++GitHub webhooks ──► /api/webhooks/github ───────────────┘        └──► GitHub API (as the App)
+                                                         │
+                                                         └──► Redis ◄── worker (RQ)
+ ```
+ 
+-- The browser only talks to the frontend. `frontend/app/api/[...path]/route.ts` forwards `/api/*` to the backend, so session cookies stay first-party and the backend needs no CORS.
+-- Sessions are signed, HttpOnly cookies. Each request reloads the user, so a role change or deactivation applies on the next click.
+-- State-changing requests must carry the `X-Rino-CSRF: 1` header, which other sites can't add to a cross-site request.
+-- Rino never stores the user's GitHub token: it's used once at login to read who you are, then dropped.
+-- Rino always keeps at least one active Admin; the API refuses to demote or deactivate the last one.
++- The browser only talks to the frontend; `/api/*` is forwarded to the backend, so cookies stay first-party and the backend needs no CORS.
++- Sessions are signed HttpOnly cookies, and each request reloads the user, so role changes apply immediately. State-changing requests need the `X-Rino-CSRF: 1` header.
++- Webhooks are accepted only with a valid `X-Hub-Signature-256`, never unsigned.
++- A new GitHub installation is only linked to Rino when an Admin started the install from Rino. A one-time state value proves it.
++- Installation tokens last one hour, are cached in memory, and are never logged or stored. The user's own GitHub token from login is used once to read who they are, then dropped.
++- All GitHub calls go through `app/git_providers/`, behind a provider-neutral interface, so Bitbucket or Azure DevOps can be added later without touching the rest.
+ 
+ ```
+-backend/
+-  app/main.py            FastAPI app, CSRF check, health endpoint
+-  app/config.py          settings from env (refuses unsafe production config)
+-  app/models.py          orgs, users, audit_log
+-  app/security.py        session cookie, role guards
+-  app/services.py        login resolution (invite / bootstrap admin), audit helper
+-  app/github_oauth.py    GitHub OAuth calls
+-  app/routers/auth.py    login, callback, logout, /me, dev login
+-  app/routers/admin.py   users & roles, audit log (Admin only)
+-  alembic/               migrations
+-  tests/                 auth, roles, CSRF and OAuth tests
++backend/app/
++  main.py                 FastAPI app, CSRF check, health endpoint
++  config.py               settings from env (refuses unsafe production config)
++  models.py               orgs, users, audit_log, github_installations, repos, repo_test_configs
++  security.py             session cookie, role guards
++  services.py             login resolution, audit helper
++  github_oauth.py         GitHub login (OAuth)
++  git_providers/base.py   provider-neutral interface
++  git_providers/github.py GitHub App implementation
++  repo_sync.py            keep repos in step with the installation
++  repo_checks.py          validate and check a repo's test environment
++  routers/auth.py         login, callback, logout, /me, dev login
++  routers/admin.py        users & roles, audit log
++  routers/github.py       install flow, webhooks, repo setup (Admin)
++  routers/repos.py        repo and branch picker (everyone)
+ frontend/
+-  app/login              login page
+-  app/(app)/...          signed-in screens (dashboard, settings, placeholders)
+-  components/AppShell    sidebar, top bar, role-aware nav
+-  lib/api.ts             API client
++  app/login               login page
++  app/(app)/repositories  Repository Setup
++  app/(app)/settings      users & roles, audit log
++  components/AppShell     sidebar, top bar, role-aware nav
++  components/RepoSelection repo and branch picker
+ ```
+ 
+ ## What's next
+ 
+ | Step | Adds |
+ |---|---|
+-| 2 | GitHub App install, repo list, Repository Setup screen |
+ | 3 | Sandbox runner: clone, install, pytest, parse JUnit XML |
+ | 4 | pylint + bandit, triage with `rules.yaml`, Repository Dashboard |
+ | 5 | AI root-cause explanations, GitHub Issue confirm flow |
+diff --git a/backend/alembic/versions/0002_github_repos.py b/backend/alembic/versions/0002_github_repos.py
+new file mode 100644
+index 0000000..280da14
+--- /dev/null
++++ b/backend/alembic/versions/0002_github_repos.py
+@@ -0,0 +1,78 @@
++"""github installations, repos, repo test configs
++
++Revision ID: 0002
++Revises: 0001
++Create Date: 2026-10-22
++"""
++import sqlalchemy as sa
++from alembic import op
++
++revision = "0002"
++down_revision = "0001"
++branch_labels = None
++depends_on = None
++
++
++def _enum(name: str, *values: str) -> sa.Enum:
++    return sa.Enum(*values, name=name, native_enum=False, create_constraint=True, length=30)
++
++
++def upgrade() -> None:
++    op.create_table(
++        "github_installations",
++        sa.Column("id", sa.Uuid(), primary_key=True),
++        sa.Column("org_id", sa.Uuid(), sa.ForeignKey("orgs.id"), nullable=False),
++        sa.Column("installation_id", sa.BigInteger(), nullable=False, unique=True),
++        sa.Column("account_login", sa.String(100), nullable=False),
++        sa.Column("account_type", sa.String(30), nullable=False),
++        sa.Column("suspended", sa.Boolean(), nullable=False),
++        sa.Column("removed_at", sa.DateTime(timezone=True), nullable=True),
++        sa.Column("created_by_id", sa.Uuid(), sa.ForeignKey("users.id"), nullable=True),
++        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
++        sa.Column("synced_at", sa.DateTime(timezone=True), nullable=True),
++    )
++    op.create_index("ix_github_installations_org_id", "github_installations", ["org_id"])
++
++    op.create_table(
++        "repos",
++        sa.Column("id", sa.Uuid(), primary_key=True),
++        sa.Column("org_id", sa.Uuid(), sa.ForeignKey("orgs.id"), nullable=False),
++        sa.Column("installation_pk", sa.Uuid(), sa.ForeignKey("github_installations.id"), nullable=False),
++        sa.Column("github_repo_id", sa.BigInteger(), nullable=False, unique=True),
++        sa.Column("full_name", sa.String(200), nullable=False),
++        sa.Column("default_branch", sa.String(255), nullable=False),
++        sa.Column("private", sa.Boolean(), nullable=False),
++        sa.Column("enabled", sa.Boolean(), nullable=False),
++        sa.Column("removed_at", sa.DateTime(timezone=True), nullable=True),
++        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
++        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
++    )
++    op.create_index("ix_repos_org_id", "repos", ["org_id"])
++    op.create_index("ix_repos_installation_pk", "repos", ["installation_pk"])
++
++    op.create_table(
++        "repo_test_configs",
++        sa.Column("id", sa.Uuid(), primary_key=True),
++        sa.Column("repo_id", sa.Uuid(), sa.ForeignKey("repos.id"), nullable=False, unique=True),
++        sa.Column("runner", _enum("runner_type", "sandbox", "github_actions", "dev_instance"), nullable=False),
++        sa.Column("workflow_file", sa.String(255), nullable=True),
++        sa.Column("setup_command", sa.String(500), nullable=True),
++        sa.Column("test_command", sa.String(300), nullable=True),
++        sa.Column("python_version", sa.String(10), nullable=False),
++        sa.Column("shared_instance", sa.Boolean(), nullable=False),
++        sa.Column("status", _enum("config_status", "ready", "needs_attention"), nullable=False),
++        sa.Column("problems", sa.JSON(), nullable=False),
++        sa.Column("warnings", sa.JSON(), nullable=False),
++        sa.Column("last_checked_at", sa.DateTime(timezone=True), nullable=True),
++        sa.Column("updated_by_id", sa.Uuid(), sa.ForeignKey("users.id"), nullable=True),
++        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
++    )
++
++
++def downgrade() -> None:
++    op.drop_table("repo_test_configs")
++    op.drop_index("ix_repos_installation_pk", table_name="repos")
++    op.drop_index("ix_repos_org_id", table_name="repos")
++    op.drop_table("repos")
++    op.drop_index("ix_github_installations_org_id", table_name="github_installations")
++    op.drop_table("github_installations")
+diff --git a/backend/app/config.py b/backend/app/config.py
+index 283a79f..6647786 100644
+--- a/backend/app/config.py
++++ b/backend/app/config.py
+@@ -22,8 +22,27 @@ class Settings(BaseSettings):
+     github_client_id: str = ""
+     github_client_secret: str = ""
+ 
++    # GitHub App (repo access). The private key can be given as a file path
++    # (preferred) or inline, with "\n" for line breaks.
++    github_app_id: str = ""
++    github_app_slug: str = ""
++    github_app_private_key_path: str = ""
++    github_app_private_key: str = ""
++    github_webhook_secret: str = ""
++    github_api_url: str = "https://api.github.com"
++
+     dev_login_enabled: bool = False
+ 
++    @property
++    def github_app_configured(self) -> bool:
++        return bool(self.github_app_id and self.github_app_slug and (self.github_app_private_key_path or self.github_app_private_key))
++
++    def load_github_app_private_key(self) -> str:
++        if self.github_app_private_key_path:
++            with open(self.github_app_private_key_path, encoding="utf-8") as fh:
++                return fh.read()
++        return self.github_app_private_key.replace("\\n", "\n")
++
+     @property
+     def is_production(self) -> bool:
+         return self.app_env.lower() == "production"
+@@ -47,6 +66,8 @@ class Settings(BaseSettings):
+                 raise ValueError("SESSION_SECRET must be a random string of 32+ characters in production")
+             if self.dev_login_enabled:
+                 raise ValueError("DEV_LOGIN_ENABLED must be false in production")
++            if self.github_app_id and len(self.github_webhook_secret) < 20:
++                raise ValueError("GITHUB_WEBHOOK_SECRET must be set (20+ characters) in production")
+         return self
+ 
+ 
+diff --git a/backend/app/git_providers/__init__.py b/backend/app/git_providers/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/backend/app/git_providers/base.py b/backend/app/git_providers/base.py
+new file mode 100644
+index 0000000..7e6b8a7
+--- /dev/null
++++ b/backend/app/git_providers/base.py
+@@ -0,0 +1,101 @@
++"""Provider-neutral interface for git hosting (GitHub now; Bitbucket, Azure DevOps later).
++
++Nothing outside app/git_providers should talk to a git host directly. The
++`connection_id` is the provider's id for an installed connection (for GitHub,
++the App installation id).
++"""
++
++from abc import ABC, abstractmethod
++from dataclasses import dataclass, field
++
++
++class GitProviderError(Exception):
++    def __init__(self, message: str, status: int | None = None):
++        super().__init__(message)
++        self.status = status
++
++
++class InvalidWebhookSignature(Exception):
++    pass
++
++
++@dataclass
++class ConnectionInfo:
++    connection_id: int
++    account_login: str
++    account_type: str
++    suspended: bool
++
++
++@dataclass
++class RepoInfo:
++    provider_repo_id: int
++    full_name: str
++    default_branch: str
++    private: bool
++
++
++@dataclass
++class WebhookEvent:
++    """A webhook reduced to what Rino acts on."""
++
++    kind: str  # e.g. "installation", "installation_repositories", "ignored"
++    action: str | None
++    connection_id: int | None
++    repos_added: list[RepoInfo] = field(default_factory=list)
++    repos_removed: list[int] = field(default_factory=list)  # provider repo ids
++
++
++class GitProvider(ABC):
++    # ---- connections and repos (step 2) ----
++    @abstractmethod
++    def install_url(self, state: str) -> str: ...
++
++    @abstractmethod
++    def get_connection(self, connection_id: int) -> ConnectionInfo: ...
++
++    @abstractmethod
++    def list_repos(self, connection_id: int) -> list[RepoInfo]: ...
++
++    @abstractmethod
++    def get_repo(self, connection_id: int, full_name: str) -> RepoInfo: ...
++
++    @abstractmethod
++    def list_branches(self, connection_id: int, full_name: str) -> list[str]: ...
++
++    @abstractmethod
++    def get_file(self, connection_id: int, full_name: str, path: str, ref: str) -> str | None:
++        """File text, or None if it doesn't exist."""
++
++    @abstractmethod
++    def list_dir(self, connection_id: int, full_name: str, path: str, ref: str) -> list[str] | None:
++        """Entry names in a folder ("" = repo root), or None if it doesn't exist."""
++
++    @abstractmethod
++    def parse_webhook(self, headers: dict[str, str], body: bytes) -> WebhookEvent:
++        """Verify the signature (raise InvalidWebhookSignature) and parse the event."""
++
++    # ---- used from later steps; filled in as each step lands ----
++    def clone_url(self, connection_id: int, full_name: str) -> str:
++        raise NotImplementedError("Build step 3")
++
++    def push_branch(self, *args, **kwargs):
++        raise NotImplementedError("Build step 7")
++
++    def create_issue(self, *args, **kwargs):
++        raise NotImplementedError("Build step 5")
++
++    def find_issue_by_fingerprint(self, *args, **kwargs):
++        raise NotImplementedError("Build step 5")
++
++    def comment_on_issue(self, *args, **kwargs):
++        raise NotImplementedError("Build step 6")
++
++    def create_draft_pr(self, *args, **kwargs):
++        raise NotImplementedError("Build step 7")
++
++    def trigger_workflow(self, *args, **kwargs):
++        raise NotImplementedError("Build step 8")
++
++    def get_workflow_results(self, *args, **kwargs):
++        raise NotImplementedError("Build step 8")
+diff --git a/backend/app/git_providers/github.py b/backend/app/git_providers/github.py
+new file mode 100644
+index 0000000..3a95784
+--- /dev/null
++++ b/backend/app/git_providers/github.py
+@@ -0,0 +1,218 @@
++"""GitHub App implementation of GitProvider.
++
++Auth: a short-lived JWT signed with the App's private key is exchanged for an
++installation token (valid 1 hour), which is cached in memory and refreshed
++5 minutes before it expires. Tokens are never logged or stored.
++"""
++
++import base64
++import hashlib
++import hmac
++import json
++import threading
++import time
++from datetime import datetime
++from urllib.parse import quote
++
++import httpx
++import jwt
++
++from app.config import Settings
++from app.git_providers.base import (
++    ConnectionInfo,
++    GitProvider,
++    GitProviderError,
++    InvalidWebhookSignature,
++    RepoInfo,
++    WebhookEvent,
++)
++
++API_VERSION = "2022-11-28"
++PER_PAGE = 100
++MAX_PAGES = 50  # safety cap: 5,000 repos / branches
++
++
++def _repo_info(data: dict) -> RepoInfo:
++    return RepoInfo(
++        provider_repo_id=int(data["id"]),
++        full_name=data["full_name"],
++        default_branch=data.get("default_branch") or "main",
++        private=bool(data.get("private", True)),
++    )
++
++
++def _path(full_name: str, path: str = "") -> str:
++    owner, _, name = full_name.partition("/")
++    base = f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}"
++    return f"{base}/{path}" if path else base
++
++
++class GitHubProvider(GitProvider):
++    def __init__(self, settings: Settings, transport: httpx.BaseTransport | None = None):
++        self.settings = settings
++        self._client = httpx.Client(
++            base_url=settings.github_api_url,
++            timeout=15,
++            transport=transport,
++            headers={"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": API_VERSION},
++        )
++        self._tokens: dict[int, tuple[str, float]] = {}
++        self._lock = threading.Lock()
++
++    # ---------- auth ----------
++
++    def _app_jwt(self) -> str:
++        if not self.settings.github_app_configured:
++            raise GitProviderError("The GitHub App isn't configured on this server")
++        now = int(time.time())
++        payload = {"iat": now - 60, "exp": now + 540, "iss": str(self.settings.github_app_id)}
++        return jwt.encode(payload, self.settings.load_github_app_private_key(), algorithm="RS256")
++
++    def _installation_token(self, installation_id: int) -> str:
++        with self._lock:
++            cached = self._tokens.get(installation_id)
++            if cached and cached[1] - time.time() > 300:
++                return cached[0]
++        resp = self._client.post(
++            f"/app/installations/{installation_id}/access_tokens",
++            headers={"Authorization": f"Bearer {self._app_jwt()}"},
++        )
++        self._raise_for(resp, "get an access token for this installation")
++        data = resp.json()
++        expires = datetime.fromisoformat(data["expires_at"].replace("Z", "+00:00")).timestamp()
++        with self._lock:
++            self._tokens[installation_id] = (data["token"], expires)
++        return data["token"]
++
++    def forget_installation(self, installation_id: int) -> None:
++        with self._lock:
++            self._tokens.pop(installation_id, None)
++
++    # ---------- http helpers ----------
++
++    @staticmethod
++    def _raise_for(resp: httpx.Response, doing: str) -> None:
++        if resp.is_success:
++            return
++        try:
++            detail = resp.json().get("message", "")
++        except ValueError:
++            detail = ""
++        raise GitProviderError(f"GitHub refused to {doing} ({resp.status_code}{': ' + detail if detail else ''})", resp.status_code)
++
++    def _get(self, installation_id: int, path: str, doing: str, params: dict | None = None, allow_404: bool = False):
++        resp = self._client.get(
++            path, params=params, headers={"Authorization": f"Bearer {self._installation_token(installation_id)}"}
++        )
++        if allow_404 and resp.status_code == 404:
++            return None
++        self._raise_for(resp, doing)
++        return resp.json()
++
++    def _paged(self, installation_id: int, path: str, doing: str, key: str | None = None) -> list[dict]:
++        items: list[dict] = []
++        for page in range(1, MAX_PAGES + 1):
++            data = self._get(installation_id, path, doing, params={"per_page": PER_PAGE, "page": page})
++            batch = data[key] if key else data
++            items.extend(batch)
++            if len(batch) < PER_PAGE:
++                break
++        return items
++
++    # ---------- GitProvider ----------
++
++    def install_url(self, state: str) -> str:
++        return f"https://github.com/apps/{quote(self.settings.github_app_slug)}/installations/new?state={quote(state)}"
++
++    def get_connection(self, connection_id: int) -> ConnectionInfo:
++        resp = self._client.get(
++            f"/app/installations/{connection_id}", headers={"Authorization": f"Bearer {self._app_jwt()}"}
++        )
++        self._raise_for(resp, "read this installation")
++        data = resp.json()
++        account = data.get("account") or {}
++        return ConnectionInfo(
++            connection_id=int(data["id"]),
++            account_login=account.get("login", "unknown"),
++            account_type=account.get("type", "unknown"),
++            suspended=data.get("suspended_at") is not None,
++        )
++
++    def list_repos(self, connection_id: int) -> list[RepoInfo]:
++        raw = self._paged(connection_id, "/installation/repositories", "list repositories", key="repositories")
++        return [_repo_info(r) for r in raw]
++
++    def get_repo(self, connection_id: int, full_name: str) -> RepoInfo:
++        return _repo_info(self._get(connection_id, _path(full_name), "read this repository"))
++
++    def list_branches(self, connection_id: int, full_name: str) -> list[str]:
++        raw = self._paged(connection_id, _path(full_name, "branches"), "list branches")
++        return [b["name"] for b in raw]
++
++    def get_file(self, connection_id: int, full_name: str, path: str, ref: str) -> str | None:
++        data = self._get(
++            connection_id,
++            _path(full_name, f"contents/{quote(path)}"),
++            f"read {path}",
++            params={"ref": ref},
++            allow_404=True,
++        )
++        if data is None or isinstance(data, list) or data.get("type") != "file":
++            return None
++        if data.get("encoding") == "base64":
++            return base64.b64decode(data.get("content", "")).decode("utf-8", errors="replace")
++        return data.get("content")
++
++    def list_dir(self, connection_id: int, full_name: str, path: str, ref: str) -> list[str] | None:
++        suffix = f"contents/{quote(path)}" if path else "contents"
++        data = self._get(connection_id, _path(full_name, suffix), f"list {path or 'the repo root'}", params={"ref": ref}, allow_404=True)
++        if data is None or not isinstance(data, list):
++            return None
++        return [entry["name"] for entry in data]
++
++    def parse_webhook(self, headers: dict[str, str], body: bytes) -> WebhookEvent:
++        secret = self.settings.github_webhook_secret
++        if not secret:
++            raise InvalidWebhookSignature("No webhook secret configured")
++        given = headers.get("x-hub-signature-256", "")
++        expected = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
++        if not hmac.compare_digest(given, expected):
++            raise InvalidWebhookSignature("Signature mismatch")
++
++        event = headers.get("x-github-event", "")
++        try:
++            payload = json.loads(body)
++        except ValueError as exc:
++            raise InvalidWebhookSignature("Body is not JSON") from exc
++        installation_id = (payload.get("installation") or {}).get("id")
++        action = payload.get("action")
++
++        if event == "installation":
++            return WebhookEvent("installation", action, installation_id)
++        if event == "installation_repositories":
++            added = [
++                RepoInfo(int(r["id"]), r["full_name"], r.get("default_branch") or "", bool(r.get("private", True)))
++                for r in payload.get("repositories_added", [])
++            ]
++            removed = [int(r["id"]) for r in payload.get("repositories_removed", [])]
++            return WebhookEvent("installation_repositories", action, installation_id, added, removed)
++        return WebhookEvent("ignored", action, installation_id)
++
++    def clone_url(self, connection_id: int, full_name: str) -> str:
++        token = self._installation_token(connection_id)
++        return f"https://x-access-token:{token}@github.com/{full_name}.git"
++
++
++_provider: GitHubProvider | None = None
++_provider_lock = threading.Lock()
++
++
++def get_git_provider() -> GitProvider:
++    """FastAPI dependency. One shared provider per process (keeps the token cache)."""
++    global _provider
++    from app.config import get_settings
++
++    with _provider_lock:
++        if _provider is None:
++            _provider = GitHubProvider(get_settings())
++        return _provider
+diff --git a/backend/app/main.py b/backend/app/main.py
+index 9c734b8..319157b 100644
+--- a/backend/app/main.py
++++ b/backend/app/main.py
+@@ -6,7 +6,7 @@ from fastapi.responses import JSONResponse
+ from sqlalchemy import text
+ 
+ from app.db import SessionLocal
+-from app.routers import admin, auth
++from app.routers import admin, auth, github, repos
+ from app.security import csrf_ok
+ from app.services import get_or_create_org
+ 
+@@ -39,3 +39,5 @@ def health() -> dict:
+ 
+ app.include_router(auth.router)
+ app.include_router(admin.router)
++app.include_router(github.router)
++app.include_router(repos.router)
+diff --git a/backend/app/models.py b/backend/app/models.py
+index 5cc050a..1052aae 100644
+--- a/backend/app/models.py
++++ b/backend/app/models.py
+@@ -1,7 +1,7 @@
+ """Database models.
+ 
+-Step 1 covers orgs, users and the audit log. Tables for repos, runs, findings,
+-fixes and PRs are added by the migrations of later build steps.
++Step 1: orgs, users, audit log. Step 2: GitHub App installations, repos and
++each repo's test environment. Runs, findings, fixes and PRs come later.
+ """
+ 
+ import enum
+@@ -67,3 +67,83 @@ class AuditLog(Base):
+     target_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
+     details: Mapped[dict] = mapped_column(JSON, default=dict)
+     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
++
++
++class RunnerType(str, enum.Enum):
++    sandbox = "sandbox"
++    github_actions = "github_actions"
++    dev_instance = "dev_instance"
++
++
++class ConfigStatus(str, enum.Enum):
++    ready = "ready"
++    needs_attention = "needs_attention"
++
++
++def _enum(cls: type[enum.Enum], name: str) -> Enum:
++    return Enum(cls, name=name, native_enum=False, create_constraint=True, length=30)
++
++
++class GithubInstallation(Base):
++    """One install of Rino's GitHub App on a GitHub user or organization."""
++
++    __tablename__ = "github_installations"
++
++    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
++    org_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("orgs.id"), index=True)
++    installation_id: Mapped[int] = mapped_column(BigInteger, unique=True)
++    account_login: Mapped[str] = mapped_column(String(100))
++    account_type: Mapped[str] = mapped_column(String(30))
++    suspended: Mapped[bool] = mapped_column(Boolean, default=False)
++    removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
++    created_by_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
++    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
++    synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
++
++    @property
++    def usable(self) -> bool:
++        return self.removed_at is None and not self.suspended
++
++
++class Repo(Base):
++    __tablename__ = "repos"
++
++    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
++    org_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("orgs.id"), index=True)
++    installation_pk: Mapped[uuid.UUID] = mapped_column(ForeignKey("github_installations.id"), index=True)
++    github_repo_id: Mapped[int] = mapped_column(BigInteger, unique=True)
++    full_name: Mapped[str] = mapped_column(String(200))
++    default_branch: Mapped[str] = mapped_column(String(255))
++    private: Mapped[bool] = mapped_column(Boolean, default=True)
++    # Admin switch: a disabled repo is hidden from Developers.
++    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
++    # Set when the repo is no longer shared with the GitHub App.
++    removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
++    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
++    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
++
++    installation: Mapped[GithubInstallation] = relationship()
++    test_config: Mapped["RepoTestConfig | None"] = relationship(back_populates="repo", uselist=False)
++
++
++class RepoTestConfig(Base):
++    """Where a repo's tests run, and whether that setup checked out."""
++
++    __tablename__ = "repo_test_configs"
++
++    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
++    repo_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("repos.id"), unique=True)
++    runner: Mapped[RunnerType] = mapped_column(_enum(RunnerType, "runner_type"))
++    workflow_file: Mapped[str | None] = mapped_column(String(255), nullable=True)
++    setup_command: Mapped[str | None] = mapped_column(String(500), nullable=True)
++    test_command: Mapped[str | None] = mapped_column(String(300), nullable=True)
++    python_version: Mapped[str] = mapped_column(String(10), default="3.11")
++    shared_instance: Mapped[bool] = mapped_column(Boolean, default=False)
++    status: Mapped[ConfigStatus] = mapped_column(_enum(ConfigStatus, "config_status"))
++    problems: Mapped[list] = mapped_column(JSON, default=list)
++    warnings: Mapped[list] = mapped_column(JSON, default=list)
++    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
++    updated_by_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
++    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
++
++    repo: Mapped[Repo] = relationship(back_populates="test_config")
+diff --git a/backend/app/repo_checks.py b/backend/app/repo_checks.py
+new file mode 100644
+index 0000000..f6a9616
+--- /dev/null
++++ b/backend/app/repo_checks.py
+@@ -0,0 +1,153 @@
++"""Validate and check a repo's test environment ("Where do your tests run?").
++
++Validation (on save) catches malformed input. The connection check reads the
++repo through the GitHub App and reports problems (block runs) and warnings
++(worth fixing). Nothing is executed here; running tests starts in step 3.
++"""
++
++import re
++import shlex
++
++import yaml
++from pydantic import BaseModel, field_validator, model_validator
++
++from app.git_providers.base import GitProvider, GitProviderError
++from app.models import RunnerType
++
++PYTHON_VERSIONS = ["3.9", "3.10", "3.11", "3.12", "3.13"]
++WORKFLOW_RE = re.compile(r"^\.github/workflows/[A-Za-z0-9._-]+\.ya?ml$")
++JUNIT_ARTIFACT = "rino-junit"
++TEST_ROOT_MARKERS = {"tests", "test", "pytest.ini", "conftest.py", "pyproject.toml", "setup.cfg", "tox.ini"}
++# The test command must be one pytest invocation; Rino appends --junitxml itself.
++TEST_COMMAND_FORBIDDEN = re.compile(r"[;&|`<>$\\\n\r]")
++
++
++class TestConfigIn(BaseModel):
++    __test__ = False  # tells pytest this is not a test class
++    runner: RunnerType
++    workflow_file: str | None = None
++    setup_command: str | None = None
++    test_command: str | None = None
++    python_version: str = "3.11"
++    shared_instance: bool = False
++
++    @field_validator("workflow_file", "setup_command", "test_command", mode="before")
++    @classmethod
++    def _strip(cls, v):
++        if isinstance(v, str):
++            v = v.strip()
++            return v or None
++        return v
++
++    @model_validator(mode="after")
++    def _check(self) -> "TestConfigIn":
++        if self.python_version not in PYTHON_VERSIONS:
++            raise ValueError(f"Python version must be one of {', '.join(PYTHON_VERSIONS)}")
++
++        if self.runner == RunnerType.sandbox:
++            if not self.test_command:
++                raise ValueError("Test command is required")
++            if TEST_COMMAND_FORBIDDEN.search(self.test_command):
++                raise ValueError("Test command must be a single pytest command (no ; & | ` < > $ or line breaks)")
++            try:
++                parts = shlex.split(self.test_command)
++            except ValueError as exc:
++                raise ValueError("Test command has unbalanced quotes") from exc
++            if not (parts[:1] == ["pytest"] or parts[:3] in (["python", "-m", "pytest"], ["python3", "-m", "pytest"])):
++                raise ValueError("Test command must start with 'pytest' or 'python -m pytest'")
++            if any(p.startswith("--junitxml") or p.startswith("--junit-xml") for p in parts):
++                raise ValueError("Leave out --junitxml; Rino adds it")
++            if self.setup_command and ("\n" in self.setup_command or "\r" in self.setup_command):
++                raise ValueError("Setup command must be on one line")
++            if self.setup_command and len(self.setup_command) > 500:
++                raise ValueError("Setup command is too long (500 characters max)")
++            if len(self.test_command) > 300:
++                raise ValueError("Test command is too long (300 characters max)")
++            self.workflow_file = None
++            self.shared_instance = False
++        else:
++            if not self.workflow_file:
++                raise ValueError("Choose the workflow file that runs your tests")
++            if not WORKFLOW_RE.fullmatch(self.workflow_file):
++                raise ValueError("Workflow file must look like .github/workflows/test.yml")
++            self.setup_command = None
++            self.test_command = None
++            if self.runner == RunnerType.github_actions:
++                self.shared_instance = False
++        return self
++
++
++def _workflow_triggers(doc: dict) -> set[str]:
++    # YAML 1.1 reads a bare `on:` key as boolean True.
++    on = doc.get("on", doc.get(True))
++    if isinstance(on, str):
++        return {on}
++    if isinstance(on, list):
++        return {str(x) for x in on}
++    if isinstance(on, dict):
++        return {str(k) for k in on}
++    return set()
++
++
++def _runs_on_self_hosted(doc: dict) -> bool:
++    for job in (doc.get("jobs") or {}).values():
++        if not isinstance(job, dict):
++            continue
++        runs_on = job.get("runs-on")
++        labels = [runs_on] if isinstance(runs_on, str) else runs_on if isinstance(runs_on, list) else []
++        if isinstance(runs_on, dict):
++            labels = runs_on.get("labels") or []
++            labels = [labels] if isinstance(labels, str) else labels
++        if any(str(label) == "self-hosted" for label in labels):
++            return True
++    return False
++
++
++def check_test_env(
++    provider: GitProvider, connection_id: int, full_name: str, cfg: TestConfigIn
++) -> tuple[list[str], list[str], str | None]:
++    """Returns (problems, warnings, default_branch). Problems mean 'Needs attention'."""
++    problems: list[str] = []
++    warnings: list[str] = []
++
++    try:
++        info = provider.get_repo(connection_id, full_name)
++    except GitProviderError as exc:
++        return [f"Rino can't read this repository through the GitHub App. {exc}"], [], None
++    ref = info.default_branch
++
++    try:
++        if cfg.runner == RunnerType.sandbox:
++            root = set(provider.list_dir(connection_id, full_name, "", ref) or [])
++            if cfg.setup_command and "requirements.txt" in cfg.setup_command and "requirements.txt" not in root:
++                problems.append(f"The setup command uses requirements.txt, but there's no requirements.txt at the root of {ref}.")
++            if not cfg.setup_command:
++                warnings.append("No setup command: dependencies won't be installed before tests run.")
++            if not root & TEST_ROOT_MARKERS:
++                warnings.append(f"No tests/ folder or pytest config found at the root of {ref}; pytest may find no tests.")
++        else:
++            text = provider.get_file(connection_id, full_name, cfg.workflow_file or "", ref)
++            if text is None:
++                problems.append(f"{cfg.workflow_file} doesn't exist on {ref}.")
++            else:
++                try:
++                    doc = yaml.safe_load(text)
++                except yaml.YAMLError:
++                    doc = None
++                if not isinstance(doc, dict):
++                    problems.append(f"{cfg.workflow_file} isn't valid workflow YAML.")
++                else:
++                    if "workflow_dispatch" not in _workflow_triggers(doc):
++                        problems.append("Add `workflow_dispatch:` under `on:` in the workflow so Rino can start it.")
++                    if cfg.runner == RunnerType.dev_instance and not _runs_on_self_hosted(doc):
++                        problems.append("No job uses `runs-on: self-hosted`, so the tests won't run on your dev instance.")
++                    if JUNIT_ARTIFACT not in text:
++                        warnings.append(
++                            f"Upload pytest's JUnit XML as an artifact named `{JUNIT_ARTIFACT}` so Rino can read the results (see README)."
++                        )
++            if cfg.runner == RunnerType.dev_instance and not cfg.shared_instance:
++                warnings.append("If developers also use this dev instance, tick 'shared' so Rino runs one job at a time.")
++    except GitProviderError as exc:
++        problems.append(f"Couldn't read the repository contents. {exc}")
++
++    return problems, warnings, ref
+diff --git a/backend/app/repo_sync.py b/backend/app/repo_sync.py
+new file mode 100644
+index 0000000..5ee4d99
+--- /dev/null
++++ b/backend/app/repo_sync.py
+@@ -0,0 +1,70 @@
++"""Keep Rino's repo list in step with what the GitHub App can see."""
++
++from sqlalchemy import select
++from sqlalchemy.orm import Session
++
++from app.git_providers.base import GitProvider
++from app.models import GithubInstallation, Repo, utcnow
++
++
++def sync_installation(db: Session, provider: GitProvider, inst: GithubInstallation) -> dict:
++    """Re-read the installation and its repos from GitHub. Commits nothing; caller commits.
++
++    Repos no longer shared with the App are marked removed (kept for history).
++    Returns counts for the audit log.
++    """
++    info = provider.get_connection(inst.installation_id)
++    inst.account_login = info.account_login
++    inst.account_type = info.account_type
++    inst.suspended = info.suspended
++
++    remote = {r.provider_repo_id: r for r in provider.list_repos(inst.installation_id)}
++    existing = {r.github_repo_id: r for r in db.scalars(select(Repo).where(Repo.github_repo_id.in_(remote.keys()))).all()} if remote else {}
++    current = db.scalars(select(Repo).where(Repo.installation_pk == inst.id)).all()
++
++    added = updated = removed = 0
++    now = utcnow()
++
++    for repo_id, info_r in remote.items():
++        repo = existing.get(repo_id)
++        if repo is None:
++            db.add(
++                Repo(
++                    org_id=inst.org_id,
++                    installation_pk=inst.id,
++                    github_repo_id=repo_id,
++                    full_name=info_r.full_name,
++                    default_branch=info_r.default_branch,
++                    private=info_r.private,
++                    enabled=True,
++                )
++            )
++            added += 1
++        else:
++            if repo.org_id != inst.org_id:
++                continue  # never move a repo between orgs
++            if repo.removed_at is not None:
++                added += 1
++            else:
++                updated += 1
++            repo.installation_pk = inst.id
++            repo.full_name = info_r.full_name
++            repo.default_branch = info_r.default_branch
++            repo.private = info_r.private
++            repo.removed_at = None
++
++    for repo in current:
++        if repo.github_repo_id not in remote and repo.removed_at is None:
++            repo.removed_at = now
++            removed += 1
++
++    inst.synced_at = now
++    inst.removed_at = None
++    return {"added": added, "updated": updated, "removed": removed, "total": len(remote)}
++
++
++def mark_installation_removed(db: Session, inst: GithubInstallation) -> None:
++    now = utcnow()
++    inst.removed_at = now
++    for repo in db.scalars(select(Repo).where(Repo.installation_pk == inst.id, Repo.removed_at.is_(None))).all():
++        repo.removed_at = now
+diff --git a/backend/app/routers/github.py b/backend/app/routers/github.py
+new file mode 100644
+index 0000000..0f1e23e
+--- /dev/null
++++ b/backend/app/routers/github.py
+@@ -0,0 +1,339 @@
++"""GitHub App: install flow, repo sync, webhooks, and per-repo test environment (Admin)."""
++
++import logging
++import secrets
++import uuid
++
++from fastapi import APIRouter, Depends, HTTPException, Request, status
++from fastapi.responses import RedirectResponse
++from sqlalchemy import func, select
++from sqlalchemy.orm import Session
++
++from app.config import get_settings
++from app.db import get_db
++from app.git_providers.base import GitProvider, GitProviderError, InvalidWebhookSignature
++from app.git_providers.github import get_git_provider
++from app.models import ConfigStatus, GithubInstallation, Repo, RepoTestConfig, Role, User, utcnow
++from app.repo_sync import mark_installation_removed, sync_installation
++from app.schemas import (
++    GithubStatusOut,
++    InstallationOut,
++    RepoOut,
++    RepoPatch,
++    SyncResultOut,
++    WorkflowFileOut,
++)
++from app.security import get_current_user, require_admin
++from app.services import audit
++from app.repo_checks import TestConfigIn, check_test_env
++
++log = logging.getLogger(__name__)
++router = APIRouter(tags=["github"])
++
++STATE_COOKIE = "rino_install_state"
++SETUP_PATH = "/api/github/setup"
++
++
++def _bad_gateway(exc: GitProviderError) -> HTTPException:
++    return HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc))
++
++
++def _to_repositories(query: str) -> RedirectResponse:
++    resp = RedirectResponse(f"/repositories?{query}", status_code=status.HTTP_303_SEE_OTHER)
++    resp.delete_cookie(STATE_COOKIE, path=SETUP_PATH)
++    return resp
++
++
++# ---------------------------------------------------------------- install flow
++
++
++@router.get("/api/admin/github/install")
++def start_install(admin: User = Depends(require_admin), provider: GitProvider = Depends(get_git_provider)) -> RedirectResponse:
++    settings = get_settings()
++    if not settings.github_app_configured:
++        return _to_repositories("error=app_not_configured")
++    state = secrets.token_urlsafe(32)
++    resp = RedirectResponse(provider.install_url(state), status_code=status.HTTP_303_SEE_OTHER)
++    resp.set_cookie(STATE_COOKIE, state, max_age=900, httponly=True, secure=settings.is_production, samesite="lax", path=SETUP_PATH)
++    return resp
++
++
++@router.get(SETUP_PATH)
++def finish_install(
++    request: Request,
++    installation_id: int | None = None,
++    setup_action: str | None = None,
++    state: str | None = None,
++    db: Session = Depends(get_db),
++    provider: GitProvider = Depends(get_git_provider),
++) -> RedirectResponse:
++    """GitHub's "Setup URL": GitHub sends the Admin here after installing or updating the App."""
++    try:
++        user = get_current_user(request, db)
++    except HTTPException:
++        return RedirectResponse("/login", status_code=status.HTTP_303_SEE_OTHER)
++    if user.role != Role.admin:
++        return _to_repositories("error=forbidden")
++    if setup_action == "request":
++        return _to_repositories("error=install_requested")
++    if installation_id is None:
++        return _to_repositories("error=install_failed")
++
++    inst = db.scalars(select(GithubInstallation).where(GithubInstallation.installation_id == installation_id)).first()
++    if inst is not None and inst.org_id != user.org_id:
++        return _to_repositories("error=install_failed")
++
++    # A new installation is only bound to this org if this Admin started the
++    # install from Rino (matching state). Updates to a known one can come
++    # straight from GitHub's settings page, which sends no state.
++    expected = request.cookies.get(STATE_COOKIE)
++    state_ok = bool(state and expected and secrets.compare_digest(state, expected))
++    if inst is None and not state_ok:
++        return _to_repositories("error=invalid_state")
++
++    try:
++        info = provider.get_connection(installation_id)
++    except GitProviderError as exc:
++        log.warning("Install check failed: %s", exc)
++        return _to_repositories("error=install_failed")
++
++    created = inst is None
++    if created:
++        inst = GithubInstallation(
++            org_id=user.org_id,
++            installation_id=info.connection_id,
++            account_login=info.account_login,
++            account_type=info.account_type,
++            suspended=info.suspended,
++            created_by_id=user.id,
++        )
++        db.add(inst)
++        db.flush()
++
++    try:
++        counts = sync_installation(db, provider, inst)
++    except GitProviderError as exc:
++        db.rollback()
++        log.warning("Repo sync failed: %s", exc)
++        return _to_repositories("error=sync_failed")
++
++    audit(
++        db,
++        "github.installed" if created else "github.install_updated",
++        org_id=user.org_id,
++        actor=user,
++        target_type="installation",
++        target_id=str(inst.installation_id),
++        details={"account": inst.account_login, **counts},
++    )
++    db.commit()
++    return _to_repositories("installed=1")
++
++
++# ---------------------------------------------------------------- webhooks
++
++
++@router.post("/api/webhooks/github", status_code=status.HTTP_200_OK)
++async def github_webhook(request: Request, db: Session = Depends(get_db), provider: GitProvider = Depends(get_git_provider)) -> dict:
++    body = await request.body()
++    try:
++        event = provider.parse_webhook({k.lower(): v for k, v in request.headers.items()}, body)
++    except InvalidWebhookSignature:
++        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid signature")
++
++    if event.kind == "ignored" or event.connection_id is None:
++        return {"handled": False}
++    inst = db.scalars(select(GithubInstallation).where(GithubInstallation.installation_id == event.connection_id)).first()
++    if inst is None:
++        # Installs are only linked through Rino's own install flow.
++        return {"handled": False}
++
++    if event.kind == "installation":
++        if event.action == "deleted":
++            mark_installation_removed(db, inst)
++            if hasattr(provider, "forget_installation"):
++                provider.forget_installation(inst.installation_id)
++        elif event.action == "suspend":
++            inst.suspended = True
++        elif event.action == "unsuspend":
++            inst.suspended = False
++        else:
++            return {"handled": False}
++        audit(db, f"github.installation_{event.action}", org_id=inst.org_id, actor_label="github", target_type="installation", target_id=str(inst.installation_id))
++        db.commit()
++        return {"handled": True}
++
++    if event.kind == "installation_repositories" and inst.removed_at is None:
++        try:
++            counts = sync_installation(db, provider, inst)
++        except GitProviderError as exc:
++            db.rollback()
++            log.warning("Webhook repo sync failed: %s", exc)
++            return {"handled": False}
++        audit(db, "github.repos_synced", org_id=inst.org_id, actor_label="github", target_type="installation", target_id=str(inst.installation_id), details=counts)
++        db.commit()
++        return {"handled": True}
++
++    return {"handled": False}
++
++
++# ---------------------------------------------------------------- admin: installations
++
++
++@router.get("/api/admin/github/status", response_model=GithubStatusOut)
++def github_status(admin: User = Depends(require_admin), db: Session = Depends(get_db)) -> GithubStatusOut:
++    settings = get_settings()
++    counts = dict(
++        db.execute(
++            select(Repo.installation_pk, func.count()).where(Repo.removed_at.is_(None)).group_by(Repo.installation_pk)
++        ).all()
++    )
++    installs = db.scalars(
++        select(GithubInstallation).where(GithubInstallation.org_id == admin.org_id).order_by(GithubInstallation.created_at)
++    ).all()
++    return GithubStatusOut(
++        app_configured=settings.github_app_configured,
++        webhooks_configured=bool(settings.github_webhook_secret),
++        app_slug=settings.github_app_slug or None,
++        installations=[
++            InstallationOut(
++                id=i.id,
++                installation_id=i.installation_id,
++                account_login=i.account_login,
++                account_type=i.account_type,
++                suspended=i.suspended,
++                removed=i.removed_at is not None,
++                synced_at=i.synced_at,
++                repo_count=counts.get(i.id, 0),
++            )
++            for i in installs
++        ],
++    )
++
++
++@router.post("/api/admin/github/installations/{inst_id}/sync", response_model=SyncResultOut)
++def sync_now(
++    inst_id: uuid.UUID,
++    admin: User = Depends(require_admin),
++    db: Session = Depends(get_db),
++    provider: GitProvider = Depends(get_git_provider),
++) -> SyncResultOut:
++    inst = db.get(GithubInstallation, inst_id)
++    if inst is None or inst.org_id != admin.org_id:
++        raise HTTPException(status.HTTP_404_NOT_FOUND, "Installation not found")
++    try:
++        counts = sync_installation(db, provider, inst)
++    except GitProviderError as exc:
++        db.rollback()
++        if exc.status == 404:
++            mark_installation_removed(db, inst)
++            db.commit()
++            raise HTTPException(status.HTTP_409_CONFLICT, "This installation was removed on GitHub. Install the App again.")
++        raise _bad_gateway(exc)
++    audit(db, "github.repos_synced", org_id=admin.org_id, actor=admin, target_type="installation", target_id=str(inst.installation_id), details=counts)
++    db.commit()
++    return SyncResultOut(**counts)
++
++
++# ---------------------------------------------------------------- admin: repos and test environment
++
++
++def _admin_repo(db: Session, admin: User, repo_id: uuid.UUID) -> Repo:
++    repo = db.get(Repo, repo_id)
++    if repo is None or repo.org_id != admin.org_id:
++        raise HTTPException(status.HTTP_404_NOT_FOUND, "Repository not found")
++    return repo
++
++
++@router.get("/api/admin/repos", response_model=list[RepoOut])
++def admin_list_repos(admin: User = Depends(require_admin), db: Session = Depends(get_db)) -> list[RepoOut]:
++    repos = db.scalars(select(Repo).where(Repo.org_id == admin.org_id).order_by(Repo.removed_at.is_not(None), Repo.full_name)).all()
++    return [RepoOut.build(r) for r in repos]
++
++
++@router.patch("/api/admin/repos/{repo_id}", response_model=RepoOut)
++def admin_update_repo(repo_id: uuid.UUID, body: RepoPatch, admin: User = Depends(require_admin), db: Session = Depends(get_db)) -> RepoOut:
++    repo = _admin_repo(db, admin, repo_id)
++    if repo.enabled != body.enabled:
++        repo.enabled = body.enabled
++        audit(db, "repo.enabled" if body.enabled else "repo.disabled", org_id=admin.org_id, actor=admin, target_type="repo", target_id=str(repo.id), details={"repo": repo.full_name})
++        db.commit()
++    return RepoOut.build(repo)
++
++
++@router.get("/api/admin/repos/{repo_id}/workflows", response_model=list[WorkflowFileOut])
++def admin_list_workflows(
++    repo_id: uuid.UUID,
++    admin: User = Depends(require_admin),
++    db: Session = Depends(get_db),
++    provider: GitProvider = Depends(get_git_provider),
++) -> list[WorkflowFileOut]:
++    repo = _admin_repo(db, admin, repo_id)
++    try:
++        names = provider.list_dir(repo.installation.installation_id, repo.full_name, ".github/workflows", repo.default_branch) or []
++    except GitProviderError as exc:
++        raise _bad_gateway(exc)
++    return [WorkflowFileOut(path=f".github/workflows/{n}") for n in sorted(names) if n.endswith((".yml", ".yaml"))]
++
++
++def _apply_check(db: Session, provider: GitProvider, repo: Repo, cfg: TestConfigIn, row: RepoTestConfig) -> None:
++    problems, warnings, default_branch = check_test_env(provider, repo.installation.installation_id, repo.full_name, cfg)
++    if default_branch:
++        repo.default_branch = default_branch
++    row.problems = problems
++    row.warnings = warnings
++    row.status = ConfigStatus.needs_attention if problems else ConfigStatus.ready
++    row.last_checked_at = utcnow()
++
++
++@router.put("/api/admin/repos/{repo_id}/test-config", response_model=RepoOut)
++def admin_save_test_config(
++    repo_id: uuid.UUID,
++    body: TestConfigIn,
++    admin: User = Depends(require_admin),
++    db: Session = Depends(get_db),
++    provider: GitProvider = Depends(get_git_provider),
++) -> RepoOut:
++    repo = _admin_repo(db, admin, repo_id)
++    if repo.removed_at is not None:
++        raise HTTPException(status.HTTP_409_CONFLICT, "This repository is no longer shared with the GitHub App")
++
++    row = repo.test_config or RepoTestConfig(repo_id=repo.id, status=ConfigStatus.needs_attention, problems=[], warnings=[])
++    for field in ("runner", "workflow_file", "setup_command", "test_command", "python_version", "shared_instance"):
++        setattr(row, field, getattr(body, field))
++    row.updated_by_id = admin.id
++    if repo.test_config is None:
++        db.add(row)
++        repo.test_config = row
++
++    _apply_check(db, provider, repo, body, row)
++    audit(
++        db,
++        "repo.test_config_saved",
++        org_id=admin.org_id,
++        actor=admin,
++        target_type="repo",
++        target_id=str(repo.id),
++        details={"repo": repo.full_name, "runner": body.runner.value, "status": row.status.value},
++    )
++    db.commit()
++    return RepoOut.build(repo)
++
++
++@router.post("/api/admin/repos/{repo_id}/test-config/check", response_model=RepoOut)
++def admin_check_test_config(
++    repo_id: uuid.UUID,
++    admin: User = Depends(require_admin),
++    db: Session = Depends(get_db),
++    provider: GitProvider = Depends(get_git_provider),
++) -> RepoOut:
++    repo = _admin_repo(db, admin, repo_id)
++    row = repo.test_config
++    if row is None:
++        raise HTTPException(status.HTTP_409_CONFLICT, "Save a test environment first")
++    cfg = TestConfigIn.model_validate(
++        {f: getattr(row, f) for f in ("runner", "workflow_file", "setup_command", "test_command", "python_version", "shared_instance")}
++    )
++    _apply_check(db, provider, repo, cfg, row)
++    db.commit()
++    return RepoOut.build(repo)
+diff --git a/backend/app/routers/repos.py b/backend/app/routers/repos.py
+new file mode 100644
+index 0000000..866de63
+--- /dev/null
++++ b/backend/app/routers/repos.py
+@@ -0,0 +1,54 @@
++"""Repos visible to every signed-in member (repo and branch picker)."""
++
++import uuid
++
++from fastapi import APIRouter, Depends, HTTPException, status
++from sqlalchemy import select
++from sqlalchemy.orm import Session
++
++from app.db import get_db
++from app.git_providers.base import GitProvider, GitProviderError
++from app.git_providers.github import get_git_provider
++from app.models import GithubInstallation, Repo, User
++from app.schemas import RepoOut
++from app.security import require_member
++
++router = APIRouter(prefix="/api/repos", tags=["repos"])
++
++
++def _visible(org_id: uuid.UUID):
++    return (
++        select(Repo)
++        .join(GithubInstallation, Repo.installation_pk == GithubInstallation.id)
++        .where(
++            Repo.org_id == org_id,
++            Repo.enabled.is_(True),
++            Repo.removed_at.is_(None),
++            GithubInstallation.removed_at.is_(None),
++            GithubInstallation.suspended.is_(False),
++        )
++    )
++
++
++@router.get("", response_model=list[RepoOut])
++def list_repos(user: User = Depends(require_member), db: Session = Depends(get_db)) -> list[RepoOut]:
++    return [RepoOut.build(r) for r in db.scalars(_visible(user.org_id).order_by(Repo.full_name)).all()]
++
++
++@router.get("/{repo_id}/branches", response_model=list[str])
++def list_branches(
++    repo_id: uuid.UUID,
++    user: User = Depends(require_member),
++    db: Session = Depends(get_db),
++    provider: GitProvider = Depends(get_git_provider),
++) -> list[str]:
++    repo = db.scalars(_visible(user.org_id).where(Repo.id == repo_id)).first()
++    if repo is None:
++        raise HTTPException(status.HTTP_404_NOT_FOUND, "Repository not found")
++    try:
++        branches = provider.list_branches(repo.installation.installation_id, repo.full_name)
++    except GitProviderError as exc:
++        raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc))
++    # Default branch first, the rest alphabetical.
++    rest = sorted(b for b in branches if b != repo.default_branch)
++    return ([repo.default_branch] if repo.default_branch in branches else []) + rest
+diff --git a/backend/app/schemas.py b/backend/app/schemas.py
+index fb2ac77..0a1a8c9 100644
+--- a/backend/app/schemas.py
++++ b/backend/app/schemas.py
+@@ -3,7 +3,7 @@ from datetime import datetime
+ 
+ from pydantic import BaseModel, ConfigDict
+ 
+-from app.models import Role
++from app.models import ConfigStatus, Role, RunnerType
+ 
+ 
+ class UserOut(BaseModel):
+@@ -52,3 +52,81 @@ class AuthConfigOut(BaseModel):
+ 
+ class DevLoginIn(BaseModel):
+     github_login: str
++
++
++class TestConfigOut(BaseModel):
++    model_config = ConfigDict(from_attributes=True)
++
++    runner: RunnerType
++    workflow_file: str | None
++    setup_command: str | None
++    test_command: str | None
++    python_version: str
++    shared_instance: bool
++    status: ConfigStatus
++    problems: list[str]
++    warnings: list[str]
++    last_checked_at: datetime | None
++
++
++class RepoOut(BaseModel):
++    model_config = ConfigDict(from_attributes=True)
++
++    id: uuid.UUID
++    full_name: str
++    default_branch: str
++    private: bool
++    enabled: bool
++    removed: bool
++    installation_account: str
++    installation_usable: bool
++    test_config: TestConfigOut | None
++
++    @classmethod
++    def build(cls, repo) -> "RepoOut":
++        return cls(
++            id=repo.id,
++            full_name=repo.full_name,
++            default_branch=repo.default_branch,
++            private=repo.private,
++            enabled=repo.enabled,
++            removed=repo.removed_at is not None,
++            installation_account=repo.installation.account_login,
++            installation_usable=repo.installation.usable,
++            test_config=TestConfigOut.model_validate(repo.test_config) if repo.test_config else None,
++        )
++
++
++class InstallationOut(BaseModel):
++    model_config = ConfigDict(from_attributes=True)
++
++    id: uuid.UUID
++    installation_id: int
++    account_login: str
++    account_type: str
++    suspended: bool
++    removed: bool
++    synced_at: datetime | None
++    repo_count: int
++
++
++class GithubStatusOut(BaseModel):
++    app_configured: bool
++    webhooks_configured: bool
++    app_slug: str | None
++    installations: list[InstallationOut]
++
++
++class RepoPatch(BaseModel):
++    enabled: bool
++
++
++class SyncResultOut(BaseModel):
++    added: int
++    updated: int
++    removed: int
++    total: int
++
++
++class WorkflowFileOut(BaseModel):
++    path: str
+diff --git a/backend/app/security.py b/backend/app/security.py
+index 5b70f90..a850022 100644
+--- a/backend/app/security.py
++++ b/backend/app/security.py
+@@ -85,4 +85,7 @@ def csrf_ok(request: Request) -> bool:
+     """
+     if request.method in SAFE_METHODS or not request.url.path.startswith("/api/"):
+         return True
++    # Webhooks come from GitHub, not a browser; they're authenticated by signature instead.
++    if request.url.path.startswith("/api/webhooks/"):
++        return True
+     return request.headers.get(CSRF_HEADER) == "1"
+diff --git a/backend/requirements.txt b/backend/requirements.txt
+index ffdfe98..9d09e1e 100644
+--- a/backend/requirements.txt
++++ b/backend/requirements.txt
+@@ -9,3 +9,5 @@ pyjwt>=2.9,<3
+ rq>=2.0,<3
+ redis>=5.0,<7
+ pytest>=8,<9
++cryptography>=43,<47
++pyyaml>=6,<7
+diff --git a/backend/tests/conftest.py b/backend/tests/conftest.py
+index b09af64..76668fb 100644
+--- a/backend/tests/conftest.py
++++ b/backend/tests/conftest.py
+@@ -1,6 +1,20 @@
+ import os
+ import tempfile
+ 
++from cryptography.hazmat.primitives import serialization
++from cryptography.hazmat.primitives.asymmetric import rsa
++
++# Throwaway RSA key standing in for the GitHub App's private key.
++_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
++APP_PRIVATE_KEY = _key.private_bytes(
++    serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
++).decode()
++APP_PUBLIC_KEY = _key.public_key().public_bytes(
++    serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
++).decode()
++APP_ID = "123456"
++WEBHOOK_SECRET = "test-webhook-secret-0123456789"
++
+ # Must be set before the app modules are imported (the engine is built at import).
+ _tmp = tempfile.mkdtemp()
+ os.environ.setdefault("DATABASE_URL", f"sqlite+pysqlite:///{_tmp}/rino_test.db")
+@@ -10,15 +24,22 @@ os.environ["BOOTSTRAP_ADMIN_GITHUB_LOGIN"] = "octo-admin"
+ os.environ["GITHUB_CLIENT_ID"] = "test-client"
+ os.environ["GITHUB_CLIENT_SECRET"] = "test-secret"
+ os.environ["DEV_LOGIN_ENABLED"] = "true"
++os.environ["GITHUB_APP_ID"] = APP_ID
++os.environ["GITHUB_APP_SLUG"] = "rino-test"
++os.environ["GITHUB_APP_PRIVATE_KEY"] = APP_PRIVATE_KEY.replace("\n", "\\n")
++os.environ["GITHUB_APP_PRIVATE_KEY_PATH"] = ""
++os.environ["GITHUB_WEBHOOK_SECRET"] = WEBHOOK_SECRET
+ 
+ import pytest  # noqa: E402
+ from fastapi.testclient import TestClient  # noqa: E402
+ 
+ from app.config import get_settings  # noqa: E402
+ from app.db import Base, SessionLocal, engine  # noqa: E402
++from app.git_providers.github import GitHubProvider, get_git_provider  # noqa: E402
+ from app.main import app  # noqa: E402
+ from app.models import Role, User  # noqa: E402
+ from app.services import get_or_create_org  # noqa: E402
++from tests.fake_github import FakeGitHub  # noqa: E402
+ 
+ CSRF = {"X-Rino-CSRF": "1"}
+ 
+@@ -37,6 +58,16 @@ def db():
+         yield session
+ 
+ 
++@pytest.fixture
++def fake_github():
++    """The real GitHubProvider, talking to an in-memory GitHub."""
++    fake = FakeGitHub(APP_PUBLIC_KEY, APP_ID)
++    provider = GitHubProvider(get_settings(), transport=fake.transport())
++    app.dependency_overrides[get_git_provider] = lambda: provider
++    yield fake
++    app.dependency_overrides.pop(get_git_provider, None)
++
++
+ @pytest.fixture
+ def client():
+     with TestClient(app) as c:
+diff --git a/backend/tests/fake_github.py b/backend/tests/fake_github.py
+new file mode 100644
+index 0000000..c90c529
+--- /dev/null
++++ b/backend/tests/fake_github.py
+@@ -0,0 +1,130 @@
++"""A small in-memory stand-in for the GitHub REST API, served through httpx.MockTransport.
++
++It checks App JWTs against the test key and only lets an installation token
++read repos that belong to that installation, like the real API.
++"""
++
++import base64
++import json
++from datetime import datetime, timedelta, timezone
++from urllib.parse import unquote
++
++import httpx
++import jwt
++
++
++class FakeGitHub:
++    def __init__(self, public_key_pem: str, app_id: str):
++        self.public_key = public_key_pem
++        self.app_id = app_id
++        self.installations: dict[int, dict] = {}
++        self.files: dict[tuple[str, str], str] = {}
++        self.branches: dict[str, list[str]] = {}
++        self.tokens: dict[str, int] = {}
++        self.token_requests = 0
++        self._next_repo_id = 1000
++
++    # ---- setup helpers ----
++    def add_installation(self, inst_id: int, login: str = "acme", kind: str = "Organization") -> None:
++        self.installations[inst_id] = {"account": {"login": login, "type": kind}, "suspended_at": None, "repos": []}
++
++    def add_repo(self, inst_id: int, full_name: str, default_branch: str = "main", private: bool = True, branches=None) -> dict:
++        self._next_repo_id += 1
++        repo = {"id": self._next_repo_id, "full_name": full_name, "default_branch": default_branch, "private": private}
++        self.installations[inst_id]["repos"].append(repo)
++        self.branches[full_name] = branches or [default_branch]
++        return repo
++
++    def remove_repo(self, inst_id: int, full_name: str) -> dict:
++        repos = self.installations[inst_id]["repos"]
++        repo = next(r for r in repos if r["full_name"] == full_name)
++        repos.remove(repo)
++        return repo
++
++    def set_file(self, full_name: str, path: str, text: str) -> None:
++        self.files[(full_name, path)] = text
++
++    # ---- transport ----
++    def transport(self) -> httpx.MockTransport:
++        return httpx.MockTransport(self.handle)
++
++    def _json(self, data, status: int = 200) -> httpx.Response:
++        return httpx.Response(status, content=json.dumps(data).encode(), headers={"content-type": "application/json"})
++
++    def _not_found(self) -> httpx.Response:
++        return self._json({"message": "Not Found"}, 404)
++
++    def _check_app_jwt(self, request: httpx.Request) -> bool:
++        auth = request.headers.get("authorization", "")
++        if not auth.startswith("Bearer "):
++            return False
++        try:
++            claims = jwt.decode(auth[7:], self.public_key, algorithms=["RS256"])
++        except jwt.PyJWTError:
++            return False
++        return claims.get("iss") == self.app_id
++
++    def _installation_for_token(self, request: httpx.Request) -> int | None:
++        auth = request.headers.get("authorization", "")
++        return self.tokens.get(auth[7:]) if auth.startswith("Bearer ") else None
++
++    def _page(self, items: list, request: httpx.Request) -> list:
++        per_page = int(request.url.params.get("per_page", 30))
++        page = int(request.url.params.get("page", 1))
++        return items[(page - 1) * per_page : page * per_page]
++
++    def handle(self, request: httpx.Request) -> httpx.Response:
++        path = unquote(request.url.path)
++        parts = [p for p in path.split("/") if p]
++
++        # App-level endpoints (JWT auth)
++        if parts[:2] == ["app", "installations"]:
++            if not self._check_app_jwt(request):
++                return self._json({"message": "Bad credentials"}, 401)
++            inst_id = int(parts[2])
++            inst = self.installations.get(inst_id)
++            if inst is None:
++                return self._not_found()
++            if len(parts) == 4 and parts[3] == "access_tokens" and request.method == "POST":
++                self.token_requests += 1
++                token = f"ghs_fake_{inst_id}_{self.token_requests}"
++                self.tokens[token] = inst_id
++                expires = (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
++                return self._json({"token": token, "expires_at": expires}, 201)
++            if len(parts) == 3 and request.method == "GET":
++                return self._json({"id": inst_id, "account": inst["account"], "suspended_at": inst["suspended_at"]})
++            return self._not_found()
++
++        # Installation-token endpoints
++        inst_id = self._installation_for_token(request)
++        if inst_id is None or inst_id not in self.installations:
++            return self._json({"message": "Bad credentials"}, 401)
++        inst = self.installations[inst_id]
++
++        if parts == ["installation", "repositories"]:
++            repos = inst["repos"]
++            return self._json({"total_count": len(repos), "repositories": self._page(repos, request)})
++
++        if parts[0] == "repos" and len(parts) >= 3:
++            full_name = f"{parts[1]}/{parts[2]}"
++            repo = next((r for r in inst["repos"] if r["full_name"] == full_name), None)
++            if repo is None:
++                return self._not_found()
++            rest = parts[3:]
++            if not rest:
++                return self._json(repo)
++            if rest == ["branches"]:
++                return self._json(self._page([{"name": b} for b in self.branches.get(full_name, [])], request))
++            if rest[0] == "contents":
++                target = "/".join(rest[1:])
++                if (full_name, target) in self.files:
++                    text = self.files[(full_name, target)]
++                    return self._json(
++                        {"type": "file", "name": target.split("/")[-1], "encoding": "base64", "content": base64.b64encode(text.encode()).decode()}
++                    )
++                prefix = f"{target}/" if target else ""
++                children = sorted({p[len(prefix):].split("/")[0] for (fn, p) in self.files if fn == full_name and p.startswith(prefix)})
++                if children:
++                    return self._json([{"name": c, "type": "dir"} for c in children])
++                return self._not_found()
++        return self._not_found()
+diff --git a/backend/tests/test_github_repos.py b/backend/tests/test_github_repos.py
+new file mode 100644
+index 0000000..b458030
+--- /dev/null
++++ b/backend/tests/test_github_repos.py
+@@ -0,0 +1,355 @@
++import hashlib
++import hmac
++import json
++from urllib.parse import parse_qs, urlparse
++
++import pytest
++
++from app.models import AuditLog, GithubInstallation, Repo, Role
++from tests.conftest import CSRF, WEBHOOK_SECRET, login_as, make_user
++
++INST = 777
++
++
++# ---------------------------------------------------------------- helpers
++
++
++def install(client, fake, inst_id: int = INST) -> None:
++    """Run the full install flow: Rino -> GitHub -> setup URL."""
++    start = client.get("/api/admin/github/install", follow_redirects=False)
++    assert start.status_code == 303
++    state = parse_qs(urlparse(start.headers["location"]).query)["state"][0]
++    done = client.get(f"/api/github/setup?installation_id={inst_id}&setup_action=install&state={state}", follow_redirects=False)
++    assert done.headers["location"] == "/repositories?installed=1", done.headers["location"]
++
++
++@pytest.fixture
++def admin_with_repos(client, db, fake_github):
++    make_user(db, "boss", Role.admin)
++    make_user(db, "dev1", Role.developer)
++    fake_github.add_installation(INST, "acme")
++    fake_github.add_repo(INST, "acme/api", branches=["main", "feature/x", "dev"])
++    fake_github.add_repo(INST, "acme/web", default_branch="trunk")
++    login_as(client, "boss")
++    install(client, fake_github)
++    return fake_github
++
++
++def repo_id(client, name: str) -> str:
++    return next(r["id"] for r in client.get("/api/admin/repos").json() if r["full_name"] == name)
++
++
++def webhook(client, event: str, payload: dict, secret: str = WEBHOOK_SECRET):
++    body = json.dumps(payload).encode()
++    sig = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
++    return client.post(
++        "/api/webhooks/github",
++        content=body,
++        headers={"X-GitHub-Event": event, "X-Hub-Signature-256": sig, "Content-Type": "application/json"},
++    )
++
++
++# ---------------------------------------------------------------- install flow
++
++
++def test_install_start_redirects_to_github_with_state(client, db, fake_github):
++    make_user(db, "boss", Role.admin)
++    login_as(client, "boss")
++    resp = client.get("/api/admin/github/install", follow_redirects=False)
++    url = urlparse(resp.headers["location"])
++    assert url.netloc == "github.com" and url.path == "/apps/rino-test/installations/new"
++    assert parse_qs(url.query)["state"][0]
++
++
++def test_developer_cannot_start_install(client, db, fake_github):
++    make_user(db, "boss", Role.admin)
++    make_user(db, "dev1")
++    login_as(client, "dev1")
++    assert client.get("/api/admin/github/install", follow_redirects=False).status_code == 403
++
++
++def test_install_saves_installation_and_syncs_all_repos_across_pages(client, db, fake_github):
++    make_user(db, "boss", Role.admin)
++    fake_github.add_installation(INST, "acme")
++    for i in range(105):  # more than one page of 100
++        fake_github.add_repo(INST, f"acme/repo-{i:03d}")
++    login_as(client, "boss")
++    install(client, fake_github)
++
++    status = client.get("/api/admin/github/status").json()
++    assert status["installations"][0]["account_login"] == "acme"
++    assert status["installations"][0]["repo_count"] == 105
++    assert len(client.get("/api/admin/repos").json()) == 105
++    assert db.query(AuditLog).filter_by(action="github.installed").count() == 1
++
++
++def test_install_without_matching_state_is_refused(client, db, fake_github):
++    make_user(db, "boss", Role.admin)
++    fake_github.add_installation(INST)
++    login_as(client, "boss")
++    client.get("/api/admin/github/install", follow_redirects=False)
++    resp = client.get(f"/api/github/setup?installation_id={INST}&setup_action=install&state=forged", follow_redirects=False)
++    assert resp.headers["location"] == "/repositories?error=invalid_state"
++    assert db.query(GithubInstallation).count() == 0
++
++
++def test_update_of_known_installation_needs_no_state(client, admin_with_repos):
++    admin_with_repos.add_repo(INST, "acme/new-one")
++    resp = client.get(f"/api/github/setup?installation_id={INST}&setup_action=update", follow_redirects=False)
++    assert resp.headers["location"] == "/repositories?installed=1"
++    assert any(r["full_name"] == "acme/new-one" for r in client.get("/api/admin/repos").json())
++
++
++def test_install_of_unknown_installation_id_fails(client, db, fake_github):
++    make_user(db, "boss", Role.admin)
++    login_as(client, "boss")
++    start = client.get("/api/admin/github/install", follow_redirects=False)
++    state = parse_qs(urlparse(start.headers["location"]).query)["state"][0]
++    resp = client.get(f"/api/github/setup?installation_id=999&state={state}", follow_redirects=False)
++    assert resp.headers["location"] == "/repositories?error=install_failed"
++
++
++def test_setup_url_rejects_developers_and_signed_out(client, db, fake_github):
++    make_user(db, "boss", Role.admin)
++    make_user(db, "dev1")
++    resp = client.get(f"/api/github/setup?installation_id={INST}", follow_redirects=False)
++    assert resp.headers["location"] == "/login"
++    login_as(client, "dev1")
++    resp = client.get(f"/api/github/setup?installation_id={INST}", follow_redirects=False)
++    assert resp.headers["location"] == "/repositories?error=forbidden"
++
++
++def test_install_request_by_non_owner(client, db, fake_github):
++    make_user(db, "boss", Role.admin)
++    login_as(client, "boss")
++    resp = client.get("/api/github/setup?setup_action=request", follow_redirects=False)
++    assert resp.headers["location"] == "/repositories?error=install_requested"
++
++
++def test_installation_tokens_are_cached(client, admin_with_repos):
++    before = admin_with_repos.token_requests
++    rid = repo_id(client, "acme/api")
++    for _ in range(3):
++        client.get(f"/api/repos/{rid}/branches")
++    assert admin_with_repos.token_requests == before
++
++
++# ---------------------------------------------------------------- webhooks
++
++
++def test_webhook_rejects_bad_signature(client, admin_with_repos):
++    resp = webhook(client, "installation", {"action": "deleted", "installation": {"id": INST}}, secret="wrong-secret-xxxxxxxxxx")
++    assert resp.status_code == 401
++
++
++def test_webhook_needs_no_csrf_header_but_other_posts_do(client, admin_with_repos):
++    assert webhook(client, "ping", {"zen": "hi"}).status_code == 200
++    rid = repo_id(client, "acme/api")
++    assert client.post(f"/api/admin/repos/{rid}/test-config/check").status_code == 403  # no CSRF header
++
++
++def test_webhook_repo_removed_and_added(client, admin_with_repos):
++    gone = admin_with_repos.remove_repo(INST, "acme/web")
++    resp = webhook(client, "installation_repositories", {"action": "removed", "installation": {"id": INST}, "repositories_removed": [gone]})
++    assert resp.json() == {"handled": True}
++    names = {r["full_name"] for r in client.get("/api/repos").json()}
++    assert names == {"acme/api"}
++
++    admin_with_repos.add_repo(INST, "acme/web")  # re-added (new id in the fake)
++    admin_with_repos.add_repo(INST, "acme/docs")
++    webhook(client, "installation_repositories", {"action": "added", "installation": {"id": INST}, "repositories_added": []})
++    names = {r["full_name"] for r in client.get("/api/repos").json()}
++    assert names == {"acme/api", "acme/web", "acme/docs"}
++
++
++def test_webhook_installation_deleted_hides_everything(client, admin_with_repos):
++    webhook(client, "installation", {"action": "deleted", "installation": {"id": INST}})
++    assert client.get("/api/repos").json() == []
++    assert client.get("/api/admin/github/status").json()["installations"][0]["removed"] is True
++
++
++def test_webhook_suspend_and_unsuspend(client, admin_with_repos):
++    webhook(client, "installation", {"action": "suspend", "installation": {"id": INST}})
++    assert client.get("/api/repos").json() == []
++    webhook(client, "installation", {"action": "unsuspend", "installation": {"id": INST}})
++    assert len(client.get("/api/repos").json()) == 2
++
++
++def test_webhook_for_unlinked_installation_is_ignored(client, admin_with_repos, db):
++    resp = webhook(client, "installation", {"action": "deleted", "installation": {"id": 4242}})
++    assert resp.json() == {"handled": False}
++
++
++# ---------------------------------------------------------------- repo picker and roles
++
++
++def test_developer_sees_enabled_repos_and_branches(client, admin_with_repos):
++    rid = repo_id(client, "acme/web")
++    client.patch(f"/api/admin/repos/{rid}", json={"enabled": False}, headers=CSRF)
++
++    login_as(client, "dev1")
++    repos = client.get("/api/repos").json()
++    assert [r["full_name"] for r in repos] == ["acme/api"]
++    api_id = repos[0]["id"]
++    assert client.get(f"/api/repos/{api_id}/branches").json() == ["main", "dev", "feature/x"]
++    assert client.get(f"/api/repos/{rid}/branches").status_code == 404  # disabled
++
++
++def test_developer_cannot_use_admin_repo_endpoints(client, admin_with_repos):
++    rid = repo_id(client, "acme/api")
++    login_as(client, "dev1")
++    assert client.get("/api/admin/repos").status_code == 403
++    assert client.get("/api/admin/github/status").status_code == 403
++    assert client.patch(f"/api/admin/repos/{rid}", json={"enabled": False}, headers=CSRF).status_code == 403
++    body = {"runner": "sandbox", "test_command": "pytest"}
++    assert client.put(f"/api/admin/repos/{rid}/test-config", json=body, headers=CSRF).status_code == 403
++
++
++def test_manual_sync_marks_removed_repos(client, admin_with_repos):
++    admin_with_repos.remove_repo(INST, "acme/web")
++    inst_id = client.get("/api/admin/github/status").json()["installations"][0]["id"]
++    result = client.post(f"/api/admin/github/installations/{inst_id}/sync", headers=CSRF).json()
++    assert result["removed"] == 1
++    removed = [r for r in client.get("/api/admin/repos").json() if r["removed"]]
++    assert [r["full_name"] for r in removed] == ["acme/web"]
++
++
++# ---------------------------------------------------------------- test environment: validation
++
++
++@pytest.mark.parametrize(
++    "body",
++    [
++        {"runner": "sandbox"},
++        {"runner": "sandbox", "test_command": "pytest; rm -rf /"},
++        {"runner": "sandbox", "test_command": "pytest && echo hi"},
++        {"runner": "sandbox", "test_command": "make test"},
++        {"runner": "sandbox", "test_command": "pytest --junitxml=out.xml"},
++        {"runner": "sandbox", "test_command": "pytest $(whoami)"},
++        {"runner": "sandbox", "test_command": "pytest", "python_version": "2.7"},
++        {"runner": "sandbox", "test_command": "pytest", "setup_command": "pip install x\nrm -rf /"},
++        {"runner": "github_actions"},
++        {"runner": "github_actions", "workflow_file": "../../etc/passwd"},
++        {"runner": "dev_instance", "workflow_file": ".github/workflows/../x.yml"},
++    ],
++)
++def test_invalid_test_config_rejected(client, admin_with_repos, body):
++    rid = repo_id(client, "acme/api")
++    assert client.put(f"/api/admin/repos/{rid}/test-config", json=body, headers=CSRF).status_code == 422
++
++
++# ---------------------------------------------------------------- test environment: checks
++
++
++def save(client, name, body):
++    rid = repo_id(client, name)
++    resp = client.put(f"/api/admin/repos/{rid}/test-config", json=body, headers=CSRF)
++    assert resp.status_code == 200, resp.text
++    return resp.json()["test_config"]
++
++
++def test_sandbox_ready_when_requirements_and_tests_exist(client, admin_with_repos):
++    admin_with_repos.set_file("acme/api", "requirements.txt", "flask\n")
++    admin_with_repos.set_file("acme/api", "tests/test_app.py", "def test_x(): pass\n")
++    cfg = save(client, "acme/api", {"runner": "sandbox", "setup_command": "pip install -r requirements.txt", "test_command": "python -m pytest -q"})
++    assert cfg["status"] == "ready" and cfg["problems"] == [] and cfg["warnings"] == []
++
++
++def test_sandbox_missing_requirements_needs_attention(client, admin_with_repos):
++    admin_with_repos.set_file("acme/api", "tests/test_app.py", "")
++    cfg = save(client, "acme/api", {"runner": "sandbox", "setup_command": "pip install -r requirements.txt", "test_command": "pytest"})
++    assert cfg["status"] == "needs_attention"
++    assert "requirements.txt" in cfg["problems"][0]
++
++
++def test_sandbox_warns_when_no_tests_found(client, admin_with_repos):
++    admin_with_repos.set_file("acme/api", "requirements.txt", "")
++    cfg = save(client, "acme/api", {"runner": "sandbox", "setup_command": "pip install -r requirements.txt", "test_command": "pytest"})
++    assert cfg["status"] == "ready"
++    assert any("tests" in w for w in cfg["warnings"])
++
++
++GOOD_WORKFLOW = """
++name: tests
++on:
++  push:
++  workflow_dispatch:
++jobs:
++  test:
++    runs-on: {runs_on}
++    steps:
++      - run: pytest --junitxml=junit.xml
++      - uses: actions/upload-artifact@v4
++        with:
++          name: rino-junit
++          path: junit.xml
++"""
++
++
++def test_actions_workflow_without_dispatch_needs_attention(client, admin_with_repos):
++    admin_with_repos.set_file("acme/api", ".github/workflows/test.yml", "on: [push]\njobs:\n  t:\n    runs-on: ubuntu-latest\n")
++    cfg = save(client, "acme/api", {"runner": "github_actions", "workflow_file": ".github/workflows/test.yml"})
++    assert cfg["status"] == "needs_attention"
++    assert "workflow_dispatch" in cfg["problems"][0]
++    assert any("rino-junit" in w for w in cfg["warnings"])
++
++
++@pytest.mark.parametrize("on", ["workflow_dispatch", "[push, workflow_dispatch]"])
++def test_actions_dispatch_trigger_short_forms(client, admin_with_repos, on):
++    admin_with_repos.set_file("acme/api", ".github/workflows/t.yaml", f"on: {on}\njobs:\n  t:\n    runs-on: ubuntu-latest\n")
++    cfg = save(client, "acme/api", {"runner": "github_actions", "workflow_file": ".github/workflows/t.yaml"})
++    assert cfg["problems"] == []
++
++
++def test_actions_ready(client, admin_with_repos):
++    admin_with_repos.set_file("acme/api", ".github/workflows/test.yml", GOOD_WORKFLOW.format(runs_on="ubuntu-latest"))
++    cfg = save(client, "acme/api", {"runner": "github_actions", "workflow_file": ".github/workflows/test.yml"})
++    assert cfg["status"] == "ready" and cfg["warnings"] == []
++
++
++def test_missing_workflow_file(client, admin_with_repos):
++    cfg = save(client, "acme/api", {"runner": "github_actions", "workflow_file": ".github/workflows/nope.yml"})
++    assert cfg["status"] == "needs_attention" and "doesn't exist" in cfg["problems"][0]
++
++
++def test_dev_instance_requires_self_hosted_runner(client, admin_with_repos):
++    admin_with_repos.set_file("acme/api", ".github/workflows/test.yml", GOOD_WORKFLOW.format(runs_on="ubuntu-latest"))
++    cfg = save(client, "acme/api", {"runner": "dev_instance", "workflow_file": ".github/workflows/test.yml", "shared_instance": True})
++    assert cfg["status"] == "needs_attention" and "self-hosted" in cfg["problems"][0]
++
++    admin_with_repos.set_file("acme/api", ".github/workflows/test.yml", GOOD_WORKFLOW.format(runs_on="[self-hosted, linux]"))
++    cfg = save(client, "acme/api", {"runner": "dev_instance", "workflow_file": ".github/workflows/test.yml", "shared_instance": True})
++    assert cfg["status"] == "ready" and cfg["warnings"] == []
++
++
++def test_dev_instance_warns_if_not_marked_shared(client, admin_with_repos):
++    admin_with_repos.set_file("acme/api", ".github/workflows/test.yml", GOOD_WORKFLOW.format(runs_on="self-hosted"))
++    cfg = save(client, "acme/api", {"runner": "dev_instance", "workflow_file": ".github/workflows/test.yml"})
++    assert cfg["status"] == "ready" and any("shared" in w for w in cfg["warnings"])
++
++
++def test_recheck_picks_up_fixed_repo(client, admin_with_repos):
++    cfg = save(client, "acme/api", {"runner": "github_actions", "workflow_file": ".github/workflows/test.yml"})
++    assert cfg["status"] == "needs_attention"
++    admin_with_repos.set_file("acme/api", ".github/workflows/test.yml", GOOD_WORKFLOW.format(runs_on="ubuntu-latest"))
++    rid = repo_id(client, "acme/api")
++    cfg = client.post(f"/api/admin/repos/{rid}/test-config/check", headers=CSRF).json()["test_config"]
++    assert cfg["status"] == "ready"
++
++
++def test_list_workflow_files(client, admin_with_repos):
++    admin_with_repos.set_file("acme/api", ".github/workflows/test.yml", "")
++    admin_with_repos.set_file("acme/api", ".github/workflows/lint.yaml", "")
++    admin_with_repos.set_file("acme/api", ".github/workflows/README.md", "")
++    rid = repo_id(client, "acme/api")
++    paths = [w["path"] for w in client.get(f"/api/admin/repos/{rid}/workflows").json()]
++    assert paths == [".github/workflows/lint.yaml", ".github/workflows/test.yml"]
++
++
++def test_repo_lookup_is_scoped_to_installation(client, admin_with_repos, db):
++    # A repo the fake GitHub doesn't share with this installation can't be read.
++    repo = db.query(Repo).filter_by(full_name="acme/web").one()
++    admin_with_repos.remove_repo(INST, "acme/web")
++    cfg = save(client, "acme/web", {"runner": "sandbox", "test_command": "pytest"})
++    assert cfg["status"] == "needs_attention" and "can't read" in cfg["problems"][0]
++    assert repo.full_name == "acme/web"
+diff --git a/docker-compose.yml b/docker-compose.yml
+index f64a7ae..348728f 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -36,6 +36,7 @@ services:
+       - "8000:8000"
+     volumes:
+       - ./backend:/app
++      - ./secrets:/secrets:ro
+     depends_on:
+       postgres:
+         condition: service_healthy
+@@ -51,6 +52,7 @@ services:
+     command: rq worker rino --url redis://redis:6379/0
+     volumes:
+       - ./backend:/app
++      - ./secrets:/secrets:ro
+     depends_on:
+       postgres:
+         condition: service_healthy
+diff --git a/frontend/app/(app)/dashboard/page.tsx b/frontend/app/(app)/dashboard/page.tsx
+index 9c95cb2..ec3d361 100644
+--- a/frontend/app/(app)/dashboard/page.tsx
++++ b/frontend/app/(app)/dashboard/page.tsx
+@@ -3,38 +3,77 @@
+ import Link from "next/link";
+ 
+ import { PageHeader, useMe } from "@/components/AppShell";
++import { useRepoSelection } from "@/components/RepoSelection";
++import { RUNNER_LABELS } from "@/lib/api";
+ 
+ const CARDS = ["Critical", "High", "Medium", "Low", "Tests failed", "Fixes awaiting approval"];
+ 
+ export default function DashboardPage() {
+   const me = useMe();
++  const { repos, repo, branch, branchError } = useRepoSelection();
++  const cfg = repo?.test_config ?? null;
++  const ready = cfg?.status === "ready";
++
+   return (
+     <>
+-      <PageHeader title="Repository Dashboard" subtitle={`Signed in as ${me.github_login} (${me.role}).`} />
++      <PageHeader title="Repository Dashboard" subtitle={repo ? `${repo.full_name} · ${branch ?? "…"}` : undefined} />
+ 
+-      <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
+-        {CARDS.map((label) => (
+-          <div key={label} className="card px-4 py-3">
+-            <p className="label">{label}</p>
+-            <p className="mt-1 text-2xl font-semibold text-ink-faint">—</p>
++      {repos !== null && repos.length === 0 ? (
++        <div className="card p-8 text-center text-sm text-ink-soft">
++          <p className="font-medium text-ink">No repository connected yet</p>
++          {me.role === "admin" ? (
++            <p className="mt-1">
++              Connect one from{" "}
++              <Link href="/repositories" className="text-accent underline underline-offset-2">
++                Repository Setup
++              </Link>
++              .
++            </p>
++          ) : (
++            <p className="mt-1">An Admin needs to connect a repository before you can run an analysis.</p>
++          )}
++        </div>
++      ) : (
++        <>
++          <div className="card mb-6 flex flex-wrap items-center justify-between gap-4 px-5 py-4">
++            <div className="text-sm">
++              <p className="label">Test environment</p>
++              {cfg ? (
++                <p className="mt-1">
++                  {RUNNER_LABELS[cfg.runner]}
++                  {cfg.runner !== "sandbox" && cfg.workflow_file && <span className="ml-2 font-mono text-xs text-ink-faint">{cfg.workflow_file}</span>}
++                  {!ready && <span className="ml-2 rounded bg-amber-50 px-1.5 py-0.5 text-xs font-medium text-amber-900">Needs attention</span>}
++                </p>
++              ) : (
++                <p className="mt-1 text-ink-soft">Not set up</p>
++              )}
++              {branchError && <p className="mt-1 text-xs text-red-700">{branchError}</p>}
++            </div>
++            <div className="text-right">
++              <button className="btn-primary" disabled title="Running an analysis arrives in build step 3">
++                Start Analysis
++              </button>
++              <p className="mt-1 text-xs text-ink-faint">
++                {!cfg || !ready
++                  ? me.role === "admin"
++                    ? "Finish this repo's test environment in Repository Setup first."
++                    : "An Admin needs to finish this repo's test environment first."
++                  : "Running an analysis arrives in build step 3."}
++              </p>
++            </div>
+           </div>
+-        ))}
+-      </div>
+ 
+-      <div className="card mt-6 p-8 text-center text-sm text-ink-soft">
+-        <p className="font-medium text-ink">No repository connected yet</p>
+-        {me.role === "admin" ? (
+-          <p className="mt-1">
+-            Connect one from{" "}
+-            <Link href="/repositories" className="text-accent underline underline-offset-2">
+-              Repository Setup
+-            </Link>{" "}
+-            (arrives in build step 2).
+-          </p>
+-        ) : (
+-          <p className="mt-1">An Admin needs to connect a repository before you can run an analysis.</p>
+-        )}
+-      </div>
++          <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
++            {CARDS.map((label) => (
++              <div key={label} className="card px-4 py-3">
++                <p className="label">{label}</p>
++                <p className="mt-1 text-2xl font-semibold text-ink-faint">—</p>
++              </div>
++            ))}
++          </div>
++          <div className="card mt-6 p-8 text-center text-sm text-ink-faint">No analysis runs yet.</div>
++        </>
++      )}
+     </>
+   );
+ }
+diff --git a/frontend/app/(app)/repositories/page.tsx b/frontend/app/(app)/repositories/page.tsx
+index 9fda565..553920e 100644
+--- a/frontend/app/(app)/repositories/page.tsx
++++ b/frontend/app/(app)/repositories/page.tsx
+@@ -1,15 +1,460 @@
+ "use client";
+ 
+-import { AdminOnly, NotBuiltYet } from "@/components/AppShell";
++import { useSearchParams } from "next/navigation";
++import { Suspense, useCallback, useEffect, useState } from "react";
++
++import { AdminOnly, PageHeader } from "@/components/AppShell";
++import { useRepoSelection } from "@/components/RepoSelection";
++import {
++  api,
++  ApiError,
++  formatDate,
++  RUNNER_LABELS,
++  type GithubStatus,
++  type Repo,
++  type RunnerType,
++  type TestConfig,
++} from "@/lib/api";
++
++const BANNERS: Record<string, { kind: "ok" | "error"; text: string }> = {
++  installed: { kind: "ok", text: "GitHub App connected. Repositories are synced below." },
++  app_not_configured: { kind: "error", text: "The GitHub App isn't configured on this server yet. See the README." },
++  invalid_state: { kind: "error", text: "That install link expired or didn't start from Rino. Click Install GitHub App again." },
++  install_failed: { kind: "error", text: "Rino couldn't verify that installation with GitHub. Try installing again." },
++  sync_failed: { kind: "error", text: "Connected, but syncing repositories failed. Use Sync repos to retry." },
++  install_requested: { kind: "ok", text: "Install requested. An owner of the GitHub organization needs to approve it." },
++  forbidden: { kind: "error", text: "Only Admins can connect GitHub." },
++};
+ 
+ export default function RepositoriesPage() {
+   return (
+     <AdminOnly>
+-      <NotBuiltYet
+-        title="Repository Setup"
+-        step={2}
+-        what="Install the GitHub App, pick repositories, and choose where each repo's tests run."
+-      />
++      <PageHeader title="Repository Setup" subtitle="Connect GitHub, choose repositories, and tell Rino where each repo's tests run." />
++      <Suspense>
++        <Banner />
++      </Suspense>
++      <Setup />
+     </AdminOnly>
+   );
+ }
++
++function Banner() {
++  const params = useSearchParams();
++  const key = params.get("installed") ? "installed" : params.get("error");
++  const banner = key ? BANNERS[key] : null;
++  if (!banner) return null;
++  return (
++    <p
++      role={banner.kind === "error" ? "alert" : "status"}
++      className={`mb-4 rounded-md px-3 py-2 text-sm ${banner.kind === "error" ? "bg-red-50 text-red-800" : "bg-accent-soft text-accent"}`}
++    >
++      {banner.text}
++    </p>
++  );
++}
++
++function Setup() {
++  const selection = useRepoSelection();
++  const [status, setStatus] = useState<GithubStatus | null>(null);
++  const [repos, setRepos] = useState<Repo[] | null>(null);
++  const [editing, setEditing] = useState<string | null>(null);
++  const [error, setError] = useState<string | null>(null);
++  const [syncing, setSyncing] = useState<string | null>(null);
++
++  const load = useCallback(() => {
++    api<GithubStatus>("/admin/github/status").then(setStatus).catch((e) => setError(e.message));
++    api<Repo[]>("/admin/repos").then(setRepos).catch((e) => setError(e.message));
++  }, []);
++  useEffect(load, [load]);
++
++  function changed(updated?: Repo) {
++    if (updated) setRepos((list) => list?.map((r) => (r.id === updated.id ? updated : r)) ?? null);
++    else load();
++    selection.reload();
++  }
++
++  async function sync(instId: string) {
++    setSyncing(instId);
++    setError(null);
++    try {
++      await api(`/admin/github/installations/${instId}/sync`, { method: "POST" });
++      changed();
++    } catch (e) {
++      setError(e instanceof ApiError ? e.message : "Sync failed");
++    } finally {
++      setSyncing(null);
++    }
++  }
++
++  async function toggle(repo: Repo) {
++    try {
++      changed(await api<Repo>(`/admin/repos/${repo.id}`, { method: "PATCH", body: { enabled: !repo.enabled } }));
++    } catch (e) {
++      setError(e instanceof ApiError ? e.message : "Update failed");
++    }
++  }
++
++  const active = repos?.filter((r) => !r.removed) ?? [];
++  const removed = repos?.filter((r) => r.removed) ?? [];
++
++  return (
++    <>
++      {error && (
++        <p role="alert" className="mb-4 rounded-md bg-red-50 px-3 py-2 text-sm text-red-800">
++          {error}
++        </p>
++      )}
++
++      {/* ---- GitHub connection ---- */}
++      <section className="card mb-6">
++        <div className="flex items-center justify-between border-b border-line px-5 py-3">
++          <div>
++            <h2 className="font-medium">GitHub connection</h2>
++            <p className="text-xs text-ink-faint">Rino only sees the repositories you pick when installing the GitHub App.</p>
++          </div>
++          {status?.app_configured && (
++            <a href="/api/admin/github/install" className="btn-primary">
++              {status.installations.some((i) => !i.removed) ? "Add or change repositories" : "Install GitHub App"}
++            </a>
++          )}
++        </div>
++        <div className="px-5 py-4 text-sm">
++          {status === null && <p className="text-ink-faint">Loading…</p>}
++          {status && !status.app_configured && (
++            <p className="text-ink-soft">
++              The GitHub App isn&apos;t configured on this server. Set <code className="font-mono text-xs">GITHUB_APP_ID</code>,{" "}
++              <code className="font-mono text-xs">GITHUB_APP_SLUG</code> and the private key in <code className="font-mono text-xs">.env</code> (see
++              README), then restart.
++            </p>
++          )}
++          {status?.app_configured && !status.webhooks_configured && (
++            <p className="mb-3 rounded-md bg-amber-50 px-3 py-2 text-amber-900">
++              Webhooks aren&apos;t set up, so repo changes on GitHub won&apos;t show up automatically. Use <b>Sync repos</b>, or set{" "}
++              <code className="font-mono text-xs">GITHUB_WEBHOOK_SECRET</code>.
++            </p>
++          )}
++          {status?.app_configured && status.installations.length === 0 && (
++            <p className="text-ink-soft">Not connected yet. Click Install GitHub App and choose which repositories Rino can access.</p>
++          )}
++          {status && status.installations.length > 0 && (
++            <ul className="divide-y divide-line">
++              {status.installations.map((i) => (
++                <li key={i.id} className="flex items-center justify-between py-2.5">
++                  <div>
++                    <span className="font-medium">{i.account_login}</span>
++                    <span className="ml-2 text-ink-faint">{i.account_type}</span>
++                    {i.removed && <Badge tone="muted">Uninstalled</Badge>}
++                    {i.suspended && <Badge tone="warn">Suspended</Badge>}
++                    <p className="text-xs text-ink-faint">
++                      {i.repo_count} {i.repo_count === 1 ? "repository" : "repositories"} · last synced {formatDate(i.synced_at)}
++                    </p>
++                  </div>
++                  {!i.removed && (
++                    <button className="btn-secondary px-2.5 py-1 text-xs" disabled={syncing === i.id} onClick={() => sync(i.id)}>
++                      {syncing === i.id ? "Syncing…" : "Sync repos"}
++                    </button>
++                  )}
++                </li>
++              ))}
++            </ul>
++          )}
++        </div>
++      </section>
++
++      {/* ---- Repositories ---- */}
++      <section className="card">
++        <div className="border-b border-line px-5 py-3">
++          <h2 className="font-medium">Repositories</h2>
++          <p className="text-xs text-ink-faint">Developers see enabled repositories. Analysis needs a test environment marked Ready.</p>
++        </div>
++        <div className="overflow-x-auto">
++          <table className="w-full text-left text-sm">
++            <thead>
++              <tr className="label border-b border-line">
++                <th className="px-5 py-2 font-medium">Repository</th>
++                <th className="px-3 py-2 font-medium">Default branch</th>
++                <th className="px-3 py-2 font-medium">Tests run in</th>
++                <th className="px-3 py-2 font-medium">Status</th>
++                <th className="px-3 py-2 font-medium">Visible to developers</th>
++                <th className="px-5 py-2" />
++              </tr>
++            </thead>
++            <tbody>
++              {repos === null && (
++                <tr>
++                  <td colSpan={6} className="px-5 py-4 text-ink-faint">
++                    Loading…
++                  </td>
++                </tr>
++              )}
++              {repos !== null && active.length === 0 && (
++                <tr>
++                  <td colSpan={6} className="px-5 py-4 text-ink-faint">
++                    No repositories yet.
++                  </td>
++                </tr>
++              )}
++              {active.map((repo) => (
++                <RepoRow
++                  key={repo.id}
++                  repo={repo}
++                  open={editing === repo.id}
++                  onToggleOpen={() => setEditing(editing === repo.id ? null : repo.id)}
++                  onToggleEnabled={() => toggle(repo)}
++                  onSaved={changed}
++                />
++              ))}
++            </tbody>
++          </table>
++        </div>
++        {removed.length > 0 && (
++          <p className="border-t border-line px-5 py-3 text-xs text-ink-faint">
++            No longer shared with the GitHub App: {removed.map((r) => r.full_name).join(", ")}
++          </p>
++        )}
++      </section>
++    </>
++  );
++}
++
++function RepoRow({
++  repo,
++  open,
++  onToggleOpen,
++  onToggleEnabled,
++  onSaved,
++}: {
++  repo: Repo;
++  open: boolean;
++  onToggleOpen: () => void;
++  onToggleEnabled: () => void;
++  onSaved: (r: Repo) => void;
++}) {
++  const cfg = repo.test_config;
++  return (
++    <>
++      <tr className="border-b border-line">
++        <td className="px-5 py-2.5">
++          <span className="font-medium">{repo.full_name}</span>
++          {repo.private && <Badge tone="muted">Private</Badge>}
++        </td>
++        <td className="px-3 py-2.5 font-mono text-xs text-ink-soft">{repo.default_branch}</td>
++        <td className="px-3 py-2.5 text-ink-soft">{cfg ? RUNNER_LABELS[cfg.runner] : "—"}</td>
++        <td className="px-3 py-2.5">
++          <StatusBadge config={cfg} />
++        </td>
++        <td className="px-3 py-2.5">
++          <label className="inline-flex cursor-pointer items-center gap-2">
++            <input type="checkbox" checked={repo.enabled} onChange={onToggleEnabled} className="h-4 w-4 accent-ink" />
++            <span className="text-ink-soft">{repo.enabled ? "Yes" : "No"}</span>
++          </label>
++        </td>
++        <td className="px-5 py-2.5 text-right">
++          <button className="btn-secondary px-2.5 py-1 text-xs" onClick={onToggleOpen} aria-expanded={open}>
++            {open ? "Close" : cfg ? "Edit" : "Set up"}
++          </button>
++        </td>
++      </tr>
++      {open && (
++        <tr className="border-b border-line bg-canvas">
++          <td colSpan={6} className="px-5 py-5">
++            <TestEnvForm repo={repo} onSaved={onSaved} />
++          </td>
++        </tr>
++      )}
++    </>
++  );
++}
++
++const RUNNER_OPTIONS: { value: RunnerType; title: string; body: string }[] = [
++  { value: "github_actions", title: "GitHub Actions", body: "Rino starts your existing test workflow on GitHub and reads the results." },
++  { value: "dev_instance", title: "Dev instance", body: "Same workflow, run on your own server through a GitHub self-hosted runner." },
++  { value: "sandbox", title: "Rino sandbox", body: "Rino clones the repo into an isolated Docker container and runs pytest itself." },
++];
++
++const PYTHON_VERSIONS = ["3.9", "3.10", "3.11", "3.12", "3.13"];
++
++function TestEnvForm({ repo, onSaved }: { repo: Repo; onSaved: (r: Repo) => void }) {
++  const cfg = repo.test_config;
++  const [runner, setRunner] = useState<RunnerType>(cfg?.runner ?? "github_actions");
++  const [workflow, setWorkflow] = useState(cfg?.workflow_file ?? "");
++  const [setupCmd, setSetupCmd] = useState(cfg?.setup_command ?? "pip install -r requirements.txt");
++  const [testCmd, setTestCmd] = useState(cfg?.test_command ?? "pytest");
++  const [python, setPython] = useState(cfg?.python_version ?? "3.11");
++  const [shared, setShared] = useState(cfg?.shared_instance ?? false);
++  const [workflows, setWorkflows] = useState<string[] | null>(null);
++  const [busy, setBusy] = useState<"save" | "check" | null>(null);
++  const [error, setError] = useState<string | null>(null);
++
++  const usesWorkflow = runner !== "sandbox";
++
++  useEffect(() => {
++    if (!usesWorkflow || workflows !== null) return;
++    api<{ path: string }[]>(`/admin/repos/${repo.id}/workflows`)
++      .then((list) => {
++        const paths = list.map((w) => w.path);
++        setWorkflows(paths);
++        setWorkflow((current) => current || paths[0] || "");
++      })
++      .catch(() => setWorkflows([]));
++  }, [usesWorkflow, workflows, repo.id]);
++
++  async function saveAndCheck(e: React.FormEvent) {
++    e.preventDefault();
++    setBusy("save");
++    setError(null);
++    try {
++      const body = usesWorkflow
++        ? { runner, workflow_file: workflow, python_version: python, shared_instance: runner === "dev_instance" && shared }
++        : { runner, setup_command: setupCmd, test_command: testCmd, python_version: python };
++      onSaved(await api<Repo>(`/admin/repos/${repo.id}/test-config`, { method: "PUT", body }));
++    } catch (err) {
++      setError(err instanceof ApiError ? err.message : "Save failed");
++    } finally {
++      setBusy(null);
++    }
++  }
++
++  async function recheck() {
++    setBusy("check");
++    setError(null);
++    try {
++      onSaved(await api<Repo>(`/admin/repos/${repo.id}/test-config/check`, { method: "POST" }));
++    } catch (err) {
++      setError(err instanceof ApiError ? err.message : "Check failed");
++    } finally {
++      setBusy(null);
++    }
++  }
++
++  return (
++    <form onSubmit={saveAndCheck} className="max-w-3xl">
++      <p className="mb-2 text-sm font-medium">Where do your tests run?</p>
++      <div className="grid gap-2 sm:grid-cols-3" role="radiogroup" aria-label="Where tests run">
++        {RUNNER_OPTIONS.map((opt) => (
++          <label
++            key={opt.value}
++            className={`cursor-pointer rounded-lg border bg-white p-3 text-sm ${runner === opt.value ? "border-ink ring-1 ring-ink" : "border-line hover:border-ink-faint"}`}
++          >
++            <input type="radio" name={`runner-${repo.id}`} value={opt.value} checked={runner === opt.value} onChange={() => setRunner(opt.value)} className="sr-only" />
++            <span className="block font-medium">{opt.title}</span>
++            <span className="mt-1 block text-xs text-ink-soft">{opt.body}</span>
++          </label>
++        ))}
++      </div>
++
++      <div className="mt-4 grid gap-3 sm:grid-cols-2">
++        {usesWorkflow ? (
++          <label className="sm:col-span-2">
++            <span className="label">Workflow that runs your tests</span>
++            {workflows && workflows.length > 0 ? (
++              <select className="input mt-1 font-mono" value={workflow} onChange={(e) => setWorkflow(e.target.value)}>
++                {!workflows.includes(workflow) && workflow && <option value={workflow}>{workflow}</option>}
++                {workflows.map((w) => (
++                  <option key={w} value={w}>
++                    {w}
++                  </option>
++                ))}
++              </select>
++            ) : (
++              <input className="input mt-1 font-mono" value={workflow} onChange={(e) => setWorkflow(e.target.value)} placeholder=".github/workflows/test.yml" />
++            )}
++            <span className="mt-1 block text-xs text-ink-faint">
++              {workflows === null ? "Looking for workflow files…" : workflows.length === 0 ? `No workflow files found on ${repo.default_branch}; type the path.` : "Needs a workflow_dispatch trigger so Rino can start it."}
++            </span>
++          </label>
++        ) : (
++          <>
++            <label className="sm:col-span-2">
++              <span className="label">Setup command</span>
++              <input className="input mt-1 font-mono" value={setupCmd} onChange={(e) => setSetupCmd(e.target.value)} />
++            </label>
++            <label>
++              <span className="label">Test command</span>
++              <input className="input mt-1 font-mono" value={testCmd} onChange={(e) => setTestCmd(e.target.value)} />
++              <span className="mt-1 block text-xs text-ink-faint">One pytest command. Rino adds --junitxml itself.</span>
++            </label>
++            <label>
++              <span className="label">Python version</span>
++              <select className="input mt-1" value={python} onChange={(e) => setPython(e.target.value)}>
++                {PYTHON_VERSIONS.map((v) => (
++                  <option key={v}>{v}</option>
++                ))}
++              </select>
++            </label>
++          </>
++        )}
++        {runner === "dev_instance" && (
++          <label className="flex items-start gap-2 text-sm sm:col-span-2">
++            <input type="checkbox" checked={shared} onChange={(e) => setShared(e.target.checked)} className="mt-0.5 h-4 w-4 accent-ink" />
++            <span>
++              Dev instance is shared with developers
++              <span className="block text-xs text-ink-faint">Rino will run one job at a time so it doesn&apos;t clash with people&apos;s work.</span>
++            </span>
++          </label>
++        )}
++      </div>
++
++      {error && (
++        <p role="alert" className="mt-3 rounded-md bg-red-50 px-3 py-2 text-sm text-red-800">
++          {error}
++        </p>
++      )}
++
++      <div className="mt-4 flex items-center gap-2">
++        <button className="btn-primary" disabled={busy !== null}>
++          {busy === "save" ? "Saving…" : "Save & check"}
++        </button>
++        {cfg && (
++          <button type="button" className="btn-secondary" disabled={busy !== null} onClick={recheck}>
++            {busy === "check" ? "Checking…" : "Test connection"}
++          </button>
++        )}
++      </div>
++
++      {cfg && <CheckResults config={cfg} />}
++    </form>
++  );
++}
++
++function CheckResults({ config }: { config: TestConfig }) {
++  return (
++    <div className="mt-4 rounded-lg border border-line bg-white p-4 text-sm">
++      <div className="flex items-center gap-2">
++        <StatusBadge config={config} />
++        <span className="text-xs text-ink-faint">Last checked {formatDate(config.last_checked_at)}</span>
++      </div>
++      {config.problems.length === 0 && config.warnings.length === 0 && <p className="mt-2 text-ink-soft">All checks passed.</p>}
++      {config.problems.length > 0 && (
++        <ul className="mt-3 space-y-1.5">
++          {config.problems.map((p) => (
++            <li key={p} className="flex gap-2 text-red-800">
++              <span aria-hidden>✕</span>
++              <span>{p}</span>
++            </li>
++          ))}
++        </ul>
++      )}
++      {config.warnings.length > 0 && (
++        <ul className="mt-3 space-y-1.5">
++          {config.warnings.map((w) => (
++            <li key={w} className="flex gap-2 text-amber-900">
++              <span aria-hidden>!</span>
++              <span>{w}</span>
++            </li>
++          ))}
++        </ul>
++      )}
++    </div>
++  );
++}
++
++function StatusBadge({ config }: { config: TestConfig | null }) {
++  if (!config) return <Badge tone="muted">Not set up</Badge>;
++  return config.status === "ready" ? <Badge tone="ok">Ready</Badge> : <Badge tone="warn">Needs attention</Badge>;
++}
++
++function Badge({ tone, children }: { tone: "ok" | "warn" | "muted"; children: React.ReactNode }) {
++  const styles = { ok: "bg-accent-soft text-accent", warn: "bg-amber-50 text-amber-900", muted: "bg-canvas text-ink-faint" }[tone];
++  return <span className={`ml-2 inline-block rounded px-1.5 py-0.5 text-xs font-medium first:ml-0 ${styles}`}>{children}</span>;
++}
+diff --git a/frontend/app/api/[...path]/route.ts b/frontend/app/api/[...path]/route.ts
+index 9027f79..befa99c 100644
+--- a/frontend/app/api/[...path]/route.ts
++++ b/frontend/app/api/[...path]/route.ts
+@@ -9,7 +9,17 @@ import type { NextRequest } from "next/server";
+ export const dynamic = "force-dynamic";
+ 
+ const BACKEND_URL = process.env.BACKEND_URL ?? "http://localhost:8000";
+-const FORWARD_REQUEST_HEADERS = ["cookie", "content-type", "accept", "x-rino-csrf", "user-agent"];
++const FORWARD_REQUEST_HEADERS = [
++  "cookie",
++  "content-type",
++  "accept",
++  "x-rino-csrf",
++  "user-agent",
++  // GitHub webhooks: the body is forwarded byte-for-byte so the signature still matches.
++  "x-github-event",
++  "x-github-delivery",
++  "x-hub-signature-256",
++];
+ const DROP_RESPONSE_HEADERS = new Set(["set-cookie", "content-encoding", "content-length", "transfer-encoding", "connection"]);
+ 
+ async function proxy(req: NextRequest, ctx: { params: Promise<{ path: string[] }> }) {
+diff --git a/frontend/components/AppShell.tsx b/frontend/components/AppShell.tsx
+index 0094c53..2fa4ae7 100644
+--- a/frontend/components/AppShell.tsx
++++ b/frontend/components/AppShell.tsx
+@@ -4,6 +4,7 @@ import Link from "next/link";
+ import { usePathname, useRouter } from "next/navigation";
+ import { createContext, useContext, useEffect, useState } from "react";
+ 
++import { RepoPicker, RepoSelectionProvider } from "@/components/RepoSelection";
+ import { api, ApiError, type Me } from "@/lib/api";
+ 
+ const SessionContext = createContext<Me | null>(null);
+@@ -59,6 +60,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
+ 
+   return (
+     <SessionContext.Provider value={me}>
++      <RepoSelectionProvider>
+       <div className="flex min-h-screen">
+         <aside className="flex w-56 shrink-0 flex-col border-r border-line bg-white">
+           <div className="flex h-14 items-center gap-2 border-b border-line px-5">
+@@ -79,14 +81,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
+ 
+         <div className="flex min-w-0 flex-1 flex-col">
+           <header className="flex h-14 items-center justify-between border-b border-line bg-white px-6">
+-            <div className="flex items-center gap-2 text-sm">
+-              <select className="input w-56 py-1.5" disabled aria-label="Repository">
+-                <option>No repositories yet</option>
+-              </select>
+-              <select className="input w-36 py-1.5" disabled aria-label="Branch">
+-                <option>Branch</option>
+-              </select>
+-            </div>
++            <RepoPicker />
+             <div className="flex items-center gap-3">
+               {me.avatar_url ? (
+                 // eslint-disable-next-line @next/next/no-img-element
+@@ -106,6 +101,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
+           <main className="flex-1 p-6">{children}</main>
+         </div>
+       </div>
++      </RepoSelectionProvider>
+     </SessionContext.Provider>
+   );
+ }
+diff --git a/frontend/components/RepoSelection.tsx b/frontend/components/RepoSelection.tsx
+new file mode 100644
+index 0000000..401e6d6
+--- /dev/null
++++ b/frontend/components/RepoSelection.tsx
+@@ -0,0 +1,146 @@
++"use client";
++
++import { createContext, useCallback, useContext, useEffect, useState } from "react";
++
++import { api, type Repo } from "@/lib/api";
++
++interface RepoSelection {
++  repos: Repo[] | null;
++  repo: Repo | null;
++  branches: string[] | null;
++  branch: string | null;
++  branchError: string | null;
++  selectRepo: (id: string) => void;
++  selectBranch: (name: string) => void;
++  reload: () => void;
++}
++
++const Ctx = createContext<RepoSelection | null>(null);
++const STORAGE_KEY = "rino.selection";
++
++function readSaved(): { repoId?: string; branch?: string } {
++  try {
++    return JSON.parse(window.localStorage.getItem(STORAGE_KEY) ?? "{}");
++  } catch {
++    return {};
++  }
++}
++
++function save(repoId: string | null, branch: string | null) {
++  try {
++    window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ repoId, branch }));
++  } catch {
++    /* storage unavailable: selection just won't be remembered */
++  }
++}
++
++export function RepoSelectionProvider({ children }: { children: React.ReactNode }) {
++  const [repos, setRepos] = useState<Repo[] | null>(null);
++  const [repoId, setRepoId] = useState<string | null>(null);
++  const [branches, setBranches] = useState<string[] | null>(null);
++  const [branch, setBranch] = useState<string | null>(null);
++  const [branchError, setBranchError] = useState<string | null>(null);
++
++  const reload = useCallback(() => {
++    api<Repo[]>("/repos")
++      .then((list) => {
++        setRepos(list);
++        setRepoId((current) => {
++          const wanted = current ?? readSaved().repoId;
++          return list.some((r) => r.id === wanted) ? wanted! : (list[0]?.id ?? null);
++        });
++      })
++      .catch(() => setRepos([]));
++  }, []);
++
++  useEffect(reload, [reload]);
++
++  useEffect(() => {
++    setBranches(null);
++    setBranchError(null);
++    if (!repoId) {
++      setBranch(null);
++      return;
++    }
++    let cancelled = false;
++    api<string[]>(`/repos/${repoId}/branches`)
++      .then((list) => {
++        if (cancelled) return;
++        setBranches(list);
++        const saved = readSaved();
++        setBranch(saved.repoId === repoId && saved.branch && list.includes(saved.branch) ? saved.branch : (list[0] ?? null));
++      })
++      .catch((err) => {
++        if (cancelled) return;
++        setBranches([]);
++        setBranch(null);
++        setBranchError(err instanceof Error ? err.message : "Couldn't load branches");
++      });
++    return () => {
++      cancelled = true;
++    };
++  }, [repoId]);
++
++  useEffect(() => {
++    if (repoId && branch) save(repoId, branch);
++  }, [repoId, branch]);
++
++  const value: RepoSelection = {
++    repos,
++    repo: repos?.find((r) => r.id === repoId) ?? null,
++    branches,
++    branch,
++    branchError,
++    selectRepo: setRepoId,
++    selectBranch: setBranch,
++    reload,
++  };
++  return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
++}
++
++export function useRepoSelection(): RepoSelection {
++  const ctx = useContext(Ctx);
++  if (!ctx) throw new Error("useRepoSelection must be used inside RepoSelectionProvider");
++  return ctx;
++}
++
++export function RepoPicker() {
++  const { repos, repo, branches, branch, selectRepo, selectBranch } = useRepoSelection();
++  const empty = repos !== null && repos.length === 0;
++
++  return (
++    <div className="flex items-center gap-2 text-sm">
++      <select
++        className="input w-60 py-1.5"
++        aria-label="Repository"
++        disabled={!repos || empty}
++        value={repo?.id ?? ""}
++        onChange={(e) => selectRepo(e.target.value)}
++      >
++        {repos === null && <option value="">Loading…</option>}
++        {empty && <option value="">No repositories yet</option>}
++        {repos?.map((r) => (
++          <option key={r.id} value={r.id}>
++            {r.full_name}
++            {r.test_config?.status !== "ready" ? " (not ready)" : ""}
++          </option>
++        ))}
++      </select>
++      <select
++        className="input w-44 py-1.5"
++        aria-label="Branch"
++        disabled={!branches || branches.length === 0}
++        value={branch ?? ""}
++        onChange={(e) => selectBranch(e.target.value)}
++      >
++        {!repo && <option value="">Branch</option>}
++        {repo && branches === null && <option value="">Loading…</option>}
++        {branches?.map((b) => (
++          <option key={b} value={b}>
++            {b}
++          </option>
++        ))}
++      </select>
++    </div>
++  );
++}
+diff --git a/frontend/lib/api.ts b/frontend/lib/api.ts
+index a4b57d1..763fae9 100644
+--- a/frontend/lib/api.ts
++++ b/frontend/lib/api.ts
+@@ -30,6 +30,58 @@ export interface AuthConfig {
+   dev_login: boolean;
+ }
+ 
++export type RunnerType = "sandbox" | "github_actions" | "dev_instance";
++export type ConfigStatus = "ready" | "needs_attention";
++
++export interface TestConfig {
++  runner: RunnerType;
++  workflow_file: string | null;
++  setup_command: string | null;
++  test_command: string | null;
++  python_version: string;
++  shared_instance: boolean;
++  status: ConfigStatus;
++  problems: string[];
++  warnings: string[];
++  last_checked_at: string | null;
++}
++
++export interface Repo {
++  id: string;
++  full_name: string;
++  default_branch: string;
++  private: boolean;
++  enabled: boolean;
++  removed: boolean;
++  installation_account: string;
++  installation_usable: boolean;
++  test_config: TestConfig | null;
++}
++
++export interface Installation {
++  id: string;
++  installation_id: number;
++  account_login: string;
++  account_type: string;
++  suspended: boolean;
++  removed: boolean;
++  synced_at: string | null;
++  repo_count: number;
++}
++
++export interface GithubStatus {
++  app_configured: boolean;
++  webhooks_configured: boolean;
++  app_slug: string | null;
++  installations: Installation[];
++}
++
++export const RUNNER_LABELS: Record<RunnerType, string> = {
++  github_actions: "GitHub Actions",
++  dev_instance: "Dev instance",
++  sandbox: "Rino sandbox",
++};
++
+ export class ApiError extends Error {
+   constructor(public status: number, message: string) {
+     super(message);
+@@ -50,7 +102,8 @@ export async function api<T>(path: string, options: { method?: string; body?: un
+     try {
+       const data = await res.json();
+       if (typeof data.detail === "string") message = data.detail;
+-      else if (Array.isArray(data.detail) && data.detail[0]?.msg) message = data.detail[0].msg;
++      else if (Array.isArray(data.detail) && data.detail[0]?.msg)
++        message = String(data.detail[0].msg).replace(/^Value error, /, "");
+     } catch {
+       /* non-JSON error body */
+     }
+diff --git a/secrets/README.txt b/secrets/README.txt
+new file mode 100644
+index 0000000..0d3114e
+--- /dev/null
++++ b/secrets/README.txt
+@@ -0,0 +1,2 @@
++Put your GitHub App private key here as github-app.pem.
++This folder is git-ignored (except this note).
+-- 
+2.43.0
+
