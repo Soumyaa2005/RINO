@@ -83,8 +83,16 @@ In `.env`, set:
 
 ### 3. Start
 
+Development is the default. The frontend runs `npm run dev` with the source mounted, so edits reload:
+
 ```zsh
 docker compose up --build
+```
+
+Production builds the frontend and serves it with Nginx:
+
+```zsh
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up --build
 ```
 
 Open http://localhost:3000 and click **Login with GitHub**. Migrations run automatically when the backend starts.
